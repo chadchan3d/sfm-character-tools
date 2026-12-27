@@ -2,7 +2,7 @@
 """Test seams. Inert in the product: no module of this package assigns them.
 
 Only the test-only entry point (updater/tests/support/test_worker.py) replaces them, to
-stop at named barriers, to substitute the process query's output and to inject a write
+stop at named barriers, to substitute the process snapshot and to inject a write
 fault. The shipped worker exposes no option that reaches them.
 """
 
@@ -17,9 +17,9 @@ def _no_barrier(name):
 
 barrier = _no_barrier
 
-# None: run the real tasklist query. Otherwise a callable returning (returncode, stdout)
-# or raising, used in place of the subprocess call.
-process_query = None
+# None: read the real Windows process snapshot. Otherwise a callable returning
+# ([(process ID, executable name), ...], ending Win32 error code) or raising, used in its place.
+process_snapshot = None
 
 # None: no fault. Otherwise a Win32 error code reported for candidate writes.
 candidate_write_error = None

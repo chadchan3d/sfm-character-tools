@@ -1,49 +1,118 @@
 # -*- coding: utf-8 -*-
-"""A3 process status: RUNNING / CLEAR / UNKNOWN (ported from P1/C1 p1common.process_status).
+"""Shared process decision: CLEAR / RUNNING / UNKNOWN (A3, as amended by the Installation Process
+Detection and Waiting Amendment, revision 2, section 2). Used by the updater and by Workshop Setup.
 
-Any exception, nonzero exit, empty, unparseable or unexpected output is UNKNOWN, and only
-CLEAR lets an installation or a recovery proceed. A CLEAR result cannot exclude a later
-launch (Amendment §5, L-F).
+One Windows Tool Help process snapshot is read in this process through ctypes: no child process and
+no localized text. SFM's editor (sfm.exe) and SDK Launcher (qsdklauncher.exe) block by exact,
+case-insensitive executable name, machine-wide, with or without a visible window. Nothing is
+inferred from similar names, parent processes, window titles or Steam.
+
+CLEAR needs positive evidence: an enumeration that Windows itself ended normally, in which every
+entry has a name, this process is present and neither blocker is. Anything else that is not a
+complete enumeration containing a blocker is UNKNOWN. Only CLEAR lets an installation, a removal or
+a recovery proceed, and it cannot exclude a later launch (Offline v1 Amendment section 5, L-F).
 """
-import subprocess
+import ctypes
+import ntpath
+import os
+from ctypes import wintypes as wt
 
 from . import hooks, w32
 from .messages import Stop
 
-_TASKLIST = ["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq sfm.exe"]
+EDITOR = "sfm.exe"
+LAUNCHER = "qsdklauncher.exe"
+BLOCKERS = (EDITOR, LAUNCHER)
+
+TH32CS_SNAPPROCESS = 0x00000002
+ERROR_NO_MORE_FILES = 18
+MAX_ENTRIES = 1 << 16  # far above any real process count: an enumeration that never ends is not evidence
 
 
-def _query(no_window=False):
-    if hooks.process_query is not None:
-        return hooks.process_query()
-    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if no_window else {}
-    cp = subprocess.run(_TASKLIST, capture_output=True, text=True, timeout=30, **options)
-    return cp.returncode, cp.stdout
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", wt.LONG), ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260)]
+
+
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+_k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+_k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+_k32.Process32FirstW.restype = wt.BOOL
+_k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+_k32.Process32NextW.restype = wt.BOOL
+_k32.CloseHandle.argtypes = [wt.HANDLE]
+_k32.CloseHandle.restype = wt.BOOL
+
+
+class ProcessStatus(tuple):
+    """(status, reason), which is how every caller unpacks and records it, plus `blockers`: the
+    matched processes as (EDITOR or LAUNCHER, process ID). With UNKNOWN, `blockers` holds what an
+    incomplete enumeration did show; it never implies that everything was visible."""
+
+    def __new__(cls, status, reason, blockers=()):
+        self = tuple.__new__(cls, (status, reason))
+        self.blockers = tuple(blockers)
+        return self
+
+
+def _snapshot():
+    """One process snapshot: [(process ID, executable name), ...] and the Win32 code that ended it."""
+    snap = _k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap is None or snap == w32.INVALID_HANDLE_VALUE:
+        raise OSError("CreateToolhelp32Snapshot failed: %s" % w32.ename(ctypes.get_last_error()))
+    entries = []
+    try:
+        entry = PROCESSENTRY32W()
+        read = _k32.Process32FirstW
+        while True:
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ctypes.set_last_error(0)
+            if not read(snap, ctypes.byref(entry)):
+                return entries, ctypes.get_last_error()
+            if len(entries) >= MAX_ENTRIES:
+                raise OSError("the process list did not end after %d entries" % MAX_ENTRIES)
+            entries.append((entry.th32ProcessID, entry.szExeFile))
+            read = _k32.Process32NextW
+    finally:
+        if not _k32.CloseHandle(snap):
+            raise OSError("CloseHandle failed: %s" % w32.ename(ctypes.get_last_error()))
+
+
+def _decide(entries, end):
+    blockers = []
+    for pid, name in entries:
+        base = ntpath.basename(name).lower() if name else ""
+        if base in BLOCKERS:
+            blockers.append((base, pid))
+    blockers.sort(key=lambda b: (BLOCKERS.index(b[0]), b[1]))
+    found = ", ".join("%s (process %d)" % b for b in blockers)
+    problem = None
+    if end != ERROR_NO_MORE_FILES:
+        problem = "the process list ended unexpectedly after %d entries: %s" % (len(entries), w32.ename(end))
+    elif not entries:
+        problem = "the process list was empty"
+    elif not all(name for pid, name in entries):
+        problem = "the process list contained an entry without a name"
+    elif os.getpid() not in [pid for pid, name in entries]:
+        problem = "the process list did not contain this process"
+    if problem:
+        return ProcessStatus("UNKNOWN", problem + ("; it did show " + found if found else ""), blockers)
+    if blockers:
+        return ProcessStatus("RUNNING", found, blockers)
+    return ProcessStatus("CLEAR", "complete process list (%d entries) without %s" % (
+        len(entries), " or ".join(BLOCKERS)))
 
 
 def process_status(no_window=False):
+    """The current ProcessStatus. Never raises. `no_window` is accepted for existing callers and
+    has no effect: no child process is started."""
     try:
-        rc, out = _query(no_window=no_window)
-        if rc != 0:
-            return "UNKNOWN", "nonzero exit %s" % rc
-        lines = [l.strip() for l in out.splitlines() if l.strip()]
-        if not lines:
-            return "UNKNOWN", "empty output"
-        if len(lines) == 1 and lines[0].startswith("INFO: No tasks are running"):
-            return "CLEAR", lines[0]
-        rows = []
-        for l in lines:
-            if not (l.startswith('"') and l.endswith('"')):
-                return "UNKNOWN", "unparseable line %r" % l[:80]
-            cols = l[1:-1].split('","')
-            if len(cols) < 2 or not cols[1].isdigit():
-                return "UNKNOWN", "unparseable row %r" % l[:80]
-            rows.append(cols)
-        if all(c[0].lower() == "sfm.exe" for c in rows):
-            return "RUNNING", "%d sfm.exe process(es)" % len(rows)
-        return "UNKNOWN", "unexpected image rows"
+        return _decide(*(hooks.process_snapshot or _snapshot)())
     except Exception as e:
-        return "UNKNOWN", "query exception: %s" % e
+        return ProcessStatus("UNKNOWN", "query exception: %s" % e)
 
 
 def gate(name, journal=None):

@@ -5,8 +5,8 @@ Wraps the product worker (sfm_character_tools_updater.worker) and, for this one 
   * installs exact-token, fail-closed barriers (P1/C1 semantics): at a named barrier it
     prints `BARRIER <name>` and continues only on exactly `GO <name> <token>`; EOF, a wrong
     token or a timeout stop the operation without success;
-  * substitutes the A3 process query's output (--inject process=FORM, or process_seq with
-    forms separated by `||`, one per query, the last repeating);
+  * substitutes the A3 process snapshot (--inject process=FORM, or process_seq with
+    forms separated by `||`, one per snapshot, the last repeating);
   * injects a candidate-write fault (--inject candidate_write_error=CODE);
   * enables the Win32 call trace and adds it, with the barrier log, to the result;
   * trusts a TEST signing key (--trust-key HEX, Ed25519 raw public key) through the test-only
@@ -21,7 +21,10 @@ Wraps the product worker (sfm_character_tools_updater.worker) and, for this one 
   * (L-4) holds at a named barrier indefinitely (--hold-at NAME), after creating the marker file
     --hold-marker PATH, so that the GUI qualification can kill or close a worker mid-operation.
 
-Process forms: clear | real | raise | rc:N | output:TEXT (\\n allowed).
+Process forms (each a snapshot handed to the product's own decision, which must find this worker's
+process in it): clear | real (the product's Windows snapshot) | raise | empty | names:A,B (those
+processes besides this one; an empty name is an entry without a name) | noself:A,B (without this
+one) | end:N (this process, then the enumeration ends with Win32 error N instead of normally).
 """
 import json
 import os
@@ -33,7 +36,7 @@ from urllib.parse import urlsplit
 UPDATER = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, UPDATER)
 
-from sfm_character_tools_updater import hooks, official, w32, worker  # noqa: E402
+from sfm_character_tools_updater import hooks, official, process_gate, w32, worker  # noqa: E402
 from sfm_character_tools_updater.layout import resolve_installation  # noqa: E402
 from sfm_character_tools_updater.messages import Stop  # noqa: E402
 
@@ -42,7 +45,6 @@ HOLD = {}
 PASSED = []
 TOKEN = [None]
 BARRIER_TIMEOUT = [120.0]
-CLEAR_OUTPUT = "INFO: No tasks are running which match the specified criteria."
 NETWORK = []
 
 
@@ -98,19 +100,21 @@ def make_query(forms):
     def query():
         form = seq.pop(0) if len(seq) > 1 else seq[0]
         used.append(form)
+        me = [(os.getpid(), os.path.basename(sys.executable))]
+        end = process_gate.ERROR_NO_MORE_FILES
         if form == "real":
-            import subprocess
-            cp = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq sfm.exe"],
-                                capture_output=True, text=True, timeout=30)
-            return cp.returncode, cp.stdout
+            return process_gate._snapshot()
         if form == "clear":
-            return 0, CLEAR_OUTPUT
+            return me, end
         if form == "raise":
             raise OSError("injected query failure")
-        if form.startswith("rc:"):
-            return int(form[3:]), ""
-        if form.startswith("output:"):
-            return 0, form[len("output:"):].replace("\\n", "\n")
+        if form == "empty":
+            return [], end
+        if form.startswith("end:"):
+            return me, int(form[4:])
+        kind, _, names = form.partition(":")
+        if kind in ("names", "noself"):
+            return (me if kind == "names" else []) + [(4242 + i, n) for i, n in enumerate(names.split(","))], end
         raise ValueError("unknown process form %r" % form)
     query.used = used
     return query
@@ -160,7 +164,7 @@ def main(argv):
         else:
             raise SystemExit("unknown injection %r" % k)
     if query is not None:
-        hooks.process_query = query
+        hooks.process_snapshot = query
     if test_opts["--trust-key"]:
         hooks.extra_trusted_keys = {official.key_id_for(bytes.fromhex(k)): k for k in test_opts["--trust-key"]}
     if test_opts["--hold-at"]:

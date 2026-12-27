@@ -1,5 +1,7 @@
 """Decision-focused native-window tests; no SFM or live installation access."""
 import ctypes
+import os
+import subprocess
 import threading
 import time
 import unittest
@@ -10,6 +12,7 @@ from unittest import mock
 from workshop_installer import app, core, stage
 from workshop_installer.window import Window, user32
 from updater.sfm_character_tools_updater import process_gate
+from updater.sfm_character_tools_updater.process_gate import ProcessStatus
 
 user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.IsWindow.argtypes = [wt.HWND]
@@ -130,9 +133,10 @@ class WindowTests(unittest.TestCase):
         self.assertIn("Package version: 1.0.0", caption(setup.window.children[1]))
         self.assertIn("Installation folder:", caption(setup.window.children[1]))
         self.assertIn("Setup will install SFM Character Tools version 1.0.0.\n\n", message(setup.window))
-        prepared = mock.Mock()
+        prepared = core.Prepared("disposable", {core.MASTER: "new"}, "sidecar")
         setup.prepared = prepared
-        with mock.patch.object(core, "install", return_value={"backup": None}) as install:
+        with mock.patch.object(core, "process_status", return_value=ProcessStatus("CLEAR", "test")), \
+                mock.patch.object(core, "install", return_value={"backup": None}) as install:
             setup.install()
             self.complete(setup)
         install.assert_called_once_with(setup.game, prepared, snapshot)
@@ -199,7 +203,8 @@ class WindowTests(unittest.TestCase):
         setup = self.setup_window()
         for status, title, details in (("RUNNING", "Close Source Filmmaker to continue", False),
                                       ("UNKNOWN", "Could not check Source Filmmaker", True)):
-            setup.error({"failure": core.ProcessRefusal(status, "query detail"), "operation": None,
+            blockers = [(core.EDITOR, 42)] if status == "RUNNING" else []
+            setup.error({"failure": core.ProcessRefusal(status, "query detail", blockers), "operation": None,
                          "record_unreadable": False, "detail": "query detail"})
             self.assertEqual(caption(setup.window.children[0]), title)
             self.assertEqual("Details" in labels(setup.window), details)
@@ -331,13 +336,18 @@ class WindowTests(unittest.TestCase):
             text = message(setup.window)
             self.assertIn("Setup will %s SFM Character Tools version 1.0.0.\n\n" % verb, text)
             self.assertNotIn("Custom edits", text)
-            self.assertIn("Keep this window open, then click", text)
+            self.assertIn(app.CLOSE_SFM, text)
+            self.assertIn(app.STEAM, text)
+            self.assertIn("You can click %s now. Setup will wait for both to close, then start the installation." %
+                          ("Update / Reinstall" if existing else "Install"), text)
             self.assertIn("Installation folder:", caption(setup.window.children[1]))
             self.assertEqual("Installed version:" in caption(setup.window.children[1]), bool(installed))
         setup.installed_version = "0.9.0"
         setup.removal_consent({})
         self.assertIn("Installed version: 0.9.0", caption(setup.window.children[1]))
         self.assertIn("Your Animation Groups file and backups will remain.", message(setup.window))
+        self.assertIn(app.CLOSE_SFM, message(setup.window))
+        self.assertIn("Setup does not wait for this step. Click Uninstall after both are closed.", message(setup.window))
         self.assertEqual(labels(setup.window), {"Uninstall", "Back"})
         setup.success({"backup": None})
         self.assertIn(app.TOOLBAR, message(setup.window))
@@ -374,27 +384,33 @@ class WindowTests(unittest.TestCase):
         user32.GetWindowRect(window.children[1], ctypes.byref(body))
         self.assertAlmostEqual(body.top - title.bottom, window.px(14), delta=1)
 
-    def test_hidden_process_query_preserves_status_and_timeout(self):
-        result = mock.Mock(returncode=0, stdout='"sfm.exe","123"')
-        with mock.patch.object(process_gate.hooks, "process_query", None), \
-                mock.patch.object(process_gate.subprocess, "run", return_value=result) as run:
-            self.assertEqual(process_gate.process_status(no_window=True)[0], "RUNNING")
-            self.assertEqual(run.call_args.kwargs["creationflags"], process_gate.subprocess.CREATE_NO_WINDOW)
-            self.assertEqual(run.call_args.kwargs["timeout"], 30)
-            process_gate.process_status()
-            self.assertNotIn("creationflags", run.call_args.kwargs)
-            result.stdout = "INFO: No tasks are running which match the specified criteria."
-            self.assertEqual(process_gate.process_status(no_window=True)[0], "CLEAR")
-            result.stdout = ""
-            self.assertEqual(process_gate.process_status(no_window=True)[0], "UNKNOWN")
-            run.side_effect = process_gate.subprocess.TimeoutExpired("tasklist", 30)
-            self.assertEqual(process_gate.process_status(no_window=True)[0], "UNKNOWN")
+    def test_backend_gate_uses_the_shared_detector_without_a_child_process(self):
+        # Replaces the hidden-tasklist test: Setup now starts no process at all, so there is no
+        # console window, exit code, text or timeout. updater/tests/test_process_gate.py covers the
+        # detector itself.
+        self.assertIs(core.process_status, process_gate.process_status)
+        me, end = (os.getpid(), "SCT_Setup.exe"), process_gate.ERROR_NO_MORE_FILES
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("no child process")):
+            for snapshot, status, blockers in (
+                    (([me], end), None, None),
+                    (([me, (7, "sfm.exe")], end), "RUNNING", ((core.EDITOR, 7),)),
+                    (([me, (8, "qsdklauncher.exe")], end), "RUNNING", ((core.LAUNCHER, 8),)),
+                    (([me], 5), "UNKNOWN", ()), (([], end), "UNKNOWN", ()), (([(1, "other.exe")], end), "UNKNOWN", ())):
+                with self.subTest(snapshot=snapshot), \
+                        mock.patch.object(process_gate.hooks, "process_snapshot", lambda: snapshot):
+                    if status is None:
+                        core._process_clear()
+                        continue
+                    with self.assertRaises(core.ProcessRefusal) as refusal:
+                        core._process_clear()
+                    self.assertEqual((refusal.exception.status, refusal.exception.blockers), (status, blockers))
 
     def test_long_destination_and_heading_have_measured_space(self):
         setup = self.setup_window()
         long_path = "destination/" * 20
         setup.window.page("Setup cannot determine whether installation is complete", long_path,
-                          app.UPDATE.format(version="1.0.0", verb="reinstall") + "\n\n" + app.CLOSE_SFM.format(action="Update / Reinstall"),
+                          app.UPDATE.format(version="1.0.0", verb="reinstall") + "\n\n" + app.CLOSE_SFM + "\n\n" +
+                          app.AUTOMATIC.format(action="Update / Reinstall") + "\n\n" + app.STEAM,
                           [("Update / Reinstall", lambda: None), ("Uninstall", lambda: None), ("Close", lambda: None)])
         previous_bottom = 0
         for handle in setup.window.children:

@@ -614,7 +614,7 @@ def outcomes(steps):
     return [x.get("outcome") for x in steps]
 
 
-RUNNING = 'output:"sfm.exe","4242","Console","1","1,000 K"'
+RUNNING = "names:sfm.exe"
 
 
 # ------------------------------------------------------------------ groups
@@ -1354,11 +1354,13 @@ def group_J():
     path is covered by X5)."""
     R = []
     for nm, inj, want in (("J1_process_running", RUNNING, "RUNNING"),
+                          ("J1b_launcher_running", "names:qsdklauncher.exe", "RUNNING"),
+                          ("J1c_both_running_mixed_case", "names:QSDKLauncher.exe,SFM.EXE,sfm.exe", "RUNNING"),
                           ("J2_query_exception", "raise", "UNKNOWN"),
-                          ("J3_query_nonzero_exit", "rc:5", "UNKNOWN"),
-                          ("J4_query_empty_output", "output:", "UNKNOWN"),
-                          ("J5_query_unparseable", "output:ERROR: something odd", "UNKNOWN"),
-                          ("J6_query_other_image", 'output:"notsfm.exe","1","Console","1","1 K"', "UNKNOWN")):
+                          ("J3_enumeration_ends_with_error", "end:5", "UNKNOWN"),
+                          ("J4_query_empty_list", "empty", "UNKNOWN"),
+                          ("J5_entry_without_name", "names:", "UNKNOWN"),
+                          ("J6_worker_missing_from_list", "noself:notsfm.exe", "UNKNOWN")):
         cfg = make_install(nm)
         before = tree(cfg)
         s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, inject={"process": inj})]
@@ -1373,6 +1375,15 @@ def group_J():
                                "process status %s -> install REFUSED at the pre-lock gate (no transaction, no lock, "
                                "0 exclusive opens), recovery REFUSED; exact G1 set" % want if v else
                                "unexpected %s %s" % (outcomes(s), s[0]["details"])))
+    nm = "J6b_similar_names_do_not_block"
+    cfg = make_install(nm)
+    s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT,
+                  inject={"process": "names:notsfm.exe,sfm.exe.bak,sfm_x64.exe,qsdklauncher2.exe,steam.exe"})]
+    ok, d = final_is(cfg, ("G3", "g3"))
+    v = s[0]["outcome"] == "COMPLETE" and ok and (s[0].get("process_status") or [None])[0] == "CLEAR"
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "similar names and Steam in a complete list -> CLEAR, installed" if v else
+                           "unexpected %s %s" % (outcomes(s), s[0]["details"])))
     for nm, act, at in (("J7_barrier_eof", "eof", "act_moved_forward_2"),
                         ("J8_barrier_bad_token", "badtoken", "act_moved_forward_2"),
                         ("J9_barrier_timeout", "timeout", "act_moved_forward_2"),
@@ -1660,7 +1671,7 @@ def group_X():
                                "CONFLICT 'Use a compatible updater' without mutation; install ABANDONED" % schema
                                if v else "unexpected %s" % outcomes(s)))
     # X5 post-lock gate: CLEAR before the lock, then RUNNING / UNKNOWN -> ABANDONED before protection.
-    for nm, second in (("X5a_post_lock_gate_running", RUNNING), ("X5b_post_lock_gate_unknown", "rc:1")):
+    for nm, second in (("X5a_post_lock_gate_running", RUNNING), ("X5b_post_lock_gate_unknown", "end:5")):
         cfg = make_install(nm)
         s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, inject={"process_seq": "clear||" + second})]
         s.append(recover(nm, "rec_clear", cfg))

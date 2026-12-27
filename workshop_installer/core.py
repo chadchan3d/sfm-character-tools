@@ -19,7 +19,7 @@ from pathlib import Path
 from updater.sfm_character_tools_updater import journal as updater_journal
 from updater.sfm_character_tools_updater import w32
 from updater.sfm_character_tools_updater.layout import Layout, TXID_RE
-from updater.sfm_character_tools_updater.process_gate import process_status
+from updater.sfm_character_tools_updater.process_gate import EDITOR, LAUNCHER, process_status
 
 
 from . import release
@@ -38,6 +38,7 @@ BUTTON_HASHES = {
     BUTTON_IMPL: "7a01bd5eb828631a6bc0f2df2e5a7f692eae812877e0debe7e0a364199b63f67",
 }
 STATE_REL = "cfg/sfm_character_tools_installer"
+BACKUP_REL = STATE_REL + "/backups"
 STATE_SCHEMA = "sct-workshop-install-2"
 
 
@@ -380,15 +381,16 @@ def _state_root(game):
 
 class ProcessRefusal(Refusal):
     """Preserve process-check evidence without parsing user-facing prose."""
-    def __init__(self, status, detail):
-        self.status, self.detail = status, detail
+    def __init__(self, status, detail, blockers=()):
+        self.status, self.detail, self.blockers = status, detail, tuple(blockers)
         super().__init__("SFM process check: %s (%s)" % (status, detail))
 
 
 def _process_clear():
-    status, detail = process_status(no_window=True)
-    if status != "CLEAR":
-        raise ProcessRefusal(status, detail)
+    """Authoritative gate, independent of anything the Setup window observed. It never waits or retries."""
+    report = process_status()
+    if report[0] != "CLEAR":
+        raise ProcessRefusal(report[0], report[1], report.blockers)
 
 
 def _updater_records_clear(game):
@@ -793,13 +795,17 @@ def install(game, prepared, expected_snapshot):
         _matches_snapshot(entries, expected_snapshot)
         master = next(e for e in entries if e["path"] == MASTER)
         backup = _backup_master(game, master["old"])
-        # Recheck all consented destinations after the backup, before program writes.
-        _matches_snapshot(_classify(game, prepared)[0], expected_snapshot)
-        record = {"schema": STATE_SCHEMA, "kind": "install", "id": uuid.uuid4().hex,
-                  "package": prepared.package, "version": prepared.version,
-                  "files": dict(prepared.files), "programs": programs,
-                  "backup": backup, "entries": entries}
-        _write_json(_state_path(game, "operation.json"), record)
+        try:
+            # Recheck all consented destinations after the backup, before program writes.
+            _matches_snapshot(_classify(game, prepared)[0], expected_snapshot)
+            record = {"schema": STATE_SCHEMA, "kind": "install", "id": uuid.uuid4().hex,
+                      "package": prepared.package, "version": prepared.version,
+                      "files": dict(prepared.files), "programs": programs,
+                      "backup": backup, "entries": entries}
+            _write_json(_state_path(game, "operation.json"), record)
+        except Exception as exc:
+            exc.saved_backup = backup  # A verified copy exists although no operation was recorded.
+            raise
         return _finish_install(game, prepared, record)
 
 

@@ -298,3 +298,32 @@ Authority: "SFM Character Tools v1.1.0 — Workshop Installer Update GO" (Owner,
 **Remaining before Workshop publication:** the native acceptance; the Owner's upload of the four-file staging tree through the established Scripts-category procedure (replacing the v1.0.0 payload); a post-publication check that Steam delivers the staged hashes.
 
 **Native acceptance, run 1 (2026-11-21; record `real_sfm_qualification/workshop_v110_upgrade/RESULTS_R1.md`).** Owner: W1–W6 completed successfully, no problems observed (confirmation; individual texts not recorded). Automated: CHECK-UPDATE **FAIL**, unchanged, because it ran after the uninstall and so captured no installed v1.1.0 snapshot; CHECK-UNINSTALL **PASS**. Independently verified: the v1.1.0 Setup's update (TXT backup, v1.1.0 helper `6fb5ac65…` installed), CPM v1.1.0 `b89af5a8…` running with a verified pose save and Pose Info, and a correct uninstall; Steam's payload and Autoinit's code and settings unchanged. The Owner's v1.0.0 Workshop installation and preset library were restored exactly; the WU Pose files are kept as evidence. Assessment: sufficient for Workshop publication without a repeat, with the missing installed-state snapshot documented as a gap (covered offline by the 50-test suite).
+
+## Automatic waiting and shared process check — Stage 1 (offline source and tests only, 2026-12-27)
+
+Authority: `updater_qualification/design/OWNER_DECISION_2026-12-27_INSTALLATION_UX.md`, approving Astra's Installation Process Detection and Waiting Amendment, revision 2 (`2658fe6a…`). Base commit `1a19306f…`. **Not built, not run with real SFM or Steam, not installed, not released.** The v1.1.0 release, its Setup and every identity recorded above are unchanged. The Updater's own waiting, messages and backup correction are Stage 2 and are not in this change.
+
+**Change.**
+
+- `process_gate.py`: `tasklist` and its English text are replaced by one in-process Windows Tool Help snapshot. `sfm.exe` and `qsdklauncher.exe` each block, by exact name in any capitalization. CLEAR needs a normally ended enumeration in which every entry has a name and this process is present; anything uncertain is UNKNOWN and refuses.
+- Setup's **Install** and **Update / Reinstall** wait for both programs to close and hand over once: 0.75 s between checks, two consecutive CLEAR results, extra guidance after 10 s, expiry after 5 minutes. Cancel, Close, UNKNOWN, expiry, another page or changed request contents end the request.
+- `core.install`, `recover` and `uninstall` keep every existing check, lock, backup and record. The only change there is that a stop after the backup now carries the backup's identity, so Setup can report it.
+- Messages name only what was detected, never say that SFM is running after a failed check, and state what had already happened. The "Do not click Stop in Steam" warning returns by the amendment, section 5; it had been removed on 26 October 2026.
+
+**Superseded expectations.** The hidden-`tasklist` test is replaced by detector tests (no child process exists any more); the "Keep this window open, then click" copy is replaced by the approved guidance; the Updater's J3 to J6 cases are translated from command output to process snapshots. J6 changes meaning: an unrelated program in the list is now normal (new case J6b: no block), while a list without the caller is UNKNOWN.
+
+| Check (offline, disposable folders) | Result | Evidence boundary |
+|---|---|---|
+| Existing Workshop suite | PASS, 50/50 before and after | Published v1.1.0 ZIP and Archive A |
+| New waiting tests | PASS, 25/25 | Native controls with a scripted detector and clock; one test with the real message loop, clock and detector and a renamed `sort.exe` standing in for `sfm.exe` |
+| New waiting tests with the real protected installer | PASS, 9/9 | Nothing written while waiting; changes during the wait; SFM returning at each internal check; backup reporting; manual recovery and removal; user files kept |
+| Detector tests (`updater/tests/test_process_gate.py`) | PASS, 15/15 | Scripted Tool Help calls and the real Windows process list; five display languages in one English Windows; controlled stand-in processes; handle count over 400 checks |
+| `workshop_v110_upgrade` kit's offline test | PASS, 2/2 | Unchanged kit with the changed installer |
+| Updater groups J, N, K, X, W, U | PASS, 67/67 (64/64 before) | Test-signed software fixture of the last accepted run, reused unchanged (see below) |
+| Updater groups A to I, M, O, Q, W3 | PASS, 199/199 | Same fixture; Q uses a loopback server |
+| Updater groups W4 and P | NOT RUN | W4 queries GitHub; P needs a built application |
+| `test_menu_launcher.py` (SFM's Python 2.7) | PASS, 17/17 | |
+| `test_production_trust.py` | FAIL, 17/19 (16/19 before) | Both remaining failures exist at the base commit, reproduced on a clean checkout of it, and are left unresolved. (1) The list of Updater files allowed to change since `a30f60bc…` predates later accepted commits; `process_gate.py` was already reported, and this change adds `hooks.py`. (2) The v1 inventory specification rejects the same 21 of 31 sources before and after: 20 differ only in line endings (CRLF recorded, LF in a clean checkout) and one in content, the v1.1.0 Character Preset Manager. The third base failure, the stale `updater/SHA256SUMS.txt`, is corrected |
+| 22 deliberate defects in the detector and the wait | 20 detected | The other two remove duplicate safeguards whose counterpart was detected |
+
+**Known limits.** `run_l1.py` cannot stage its software fixture from this repository, because its specification pins the v1.0.0 Character Preset Manager; that was already so at the base commit. Real SFM, the real SDK Launcher, Steam's Running and Stop behaviour, a non-English Windows installation, and the frozen `SCT_Setup.exe` are untested and remain Stage 3 evidence.

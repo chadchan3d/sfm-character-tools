@@ -8,13 +8,27 @@ Both toolbar files are installed unconditionally. The bootstrap is inside Autoin
 
 ## User flow
 
-Subscribe, then choose **Scripts → SFM Character Tools → Install or Update (Windows Setup)**. Review the destination and replacement notice. Save your project and close SFM normally before choosing **Install** or **Update / Reinstall**. Setup checks again and refuses a running or uncheckable SFM process.
+Subscribe, then choose **Scripts → SFM Character Tools → Install or Update (Windows Setup)**. Review the destination and replacement notice, then choose **Install** or **Update / Reinstall**. You can choose it while SFM is still open.
 
-Leave Setup open while closing SFM. Steam may continue to show SFM as Running until Setup closes. After installation, close Setup before starting SFM again.
+> Save your work. Close Source Filmmaker and the SDK Launcher normally. Keep Setup open and leave both closed until Setup finishes. Steam may still show Running. Do not click Stop in Steam. It may close Setup too.
 
-Setup shows **Preparing Setup** before extracting and verifying the package. Its window stays available while one worker performs file operations. Installation, removal and recovery cannot overlap; Close is unavailable during an active operation. **Back to Setup** returns to a fresh review, without automatically repeating an operation. A running SFM process produces close-SFM instructions; an unreadable process check remains a separate refusal.
+If Source Filmmaker (`sfm.exe`) or the SDK Launcher (`qsdklauncher.exe`) is running, Setup shows a waiting page that names what it found and starts the installation by itself once both have closed:
 
-Setup displays the established installed/package versions and installation folder before consent. Matching versions are described as a reinstall. If the Windows process check fails, **Could not check Source Filmmaker** explains the refusal and Details shows the available diagnostic reason. Temporary cleanup leaves the current page visible until Setup closes; a cleanup failure is reported separately from the installation or removal result.
+- Setup checks every 0.75 seconds and needs two clear results in a row. Either program returning starts that count again.
+- While waiting, nothing is locked, backed up, recorded or written. Setup never closes SFM, the SDK Launcher or Steam.
+- After about 10 seconds the page adds that a closed program may need more time to finish closing.
+- **Cancel**, closing Setup, five minutes of waiting, or a check that Windows cannot complete ends the request. Nothing resumes it later; choose the action again.
+- One click allows one installation. If the package, destination or reviewed files change while Setup waits, it stops and asks for a new review.
+
+The installer itself checks again before taking its locks, while holding them and before replacing the first file. If SFM returns at one of those points, Setup stops, reports what had already happened, including the location of any backup, and does not try again on its own.
+
+**Uninstall**, **Finish Installation** and **Finish Uninstall** do not wait. Close both programs first, then choose the action. After installation, close Setup before starting SFM again.
+
+Setup shows **Preparing Setup** before extracting and verifying the package. Its window stays available while one worker performs file operations. Installation, removal and recovery cannot overlap; Close is unavailable during an active operation. **Back to Setup** returns to a fresh review, without automatically repeating an operation.
+
+The process check reads the Windows process list directly, so it does not depend on the display language. It matches the two exact program names in any capitalization; similar names, Setup, Control Group Updater and Steam do not count. A check that fails or is incomplete is never treated as closed.
+
+Setup displays the established installed/package versions and installation folder before consent. Matching versions are described as a reinstall. If the Windows process check fails, **Could not check Source Filmmaker** says so without claiming that SFM is running, and Details shows the diagnostic reason. **Try Again** makes a new request. Temporary cleanup leaves the current page visible until Setup closes; a cleanup failure is reported separately from the installation or removal result.
 
 Setup replaces known Character Tools program files and installs the package's matching Animation Groups TXT, sidecar and manifest. Custom TXT edits are not merged. Before replacing an existing TXT, Setup creates and verifies a timestamped backup under `usermod/cfg/sfm_character_tools_installer/backups/`. Only TXT backups are retained permanently. Setup does not inspect the CPM library in Documents.
 
@@ -26,7 +40,7 @@ The two menu entries remain separate: the Workshop entry supplies installation/u
 
 ## Interruption and removal
 
-An interrupted installation is completed from the exact verified package used to begin it. Keep SFM closed and run Setup again. If that package is absent, obtain it again. Setup does not restore an older program version, retain previous application binaries, or claim that a multi-file update is atomic. If a destination file changed after the interruption, Setup identifies it and stops automatic recovery. Preserve the change and seek recovery assistance; Setup will not overwrite it on retry. The original TXT backup is never overwritten on retry.
+An interrupted installation is completed from the exact verified package used to begin it. Close SFM and the SDK Launcher, run Setup again and choose **Finish Installation**; closing them does not continue it automatically. If that package is absent, obtain it again. Setup does not restore an older program version, retain previous application binaries, or claim that a multi-file update is atomic. If a destination file changed after the interruption, Setup identifies it and stops automatic recovery. Preserve the change and seek recovery assistance; Setup will not overwrite it on retry. The original TXT backup is never overwritten on retry.
 
 Uninstall removes known programs, dependencies, both button files, installed menu entries, the manifest and recognized sidecars. It keeps the TXT, TXT backups, unrelated files, and existing updater records and independent backups. Modified program files are included in the explicit removal consent. Shared directories are never recursively deleted.
 
@@ -60,6 +74,8 @@ The single-window interface uses Windows controls through Python's ctypes; no se
 Publication is separate: follow the already-qualified Scripts-category procedure, inspect the four-file upload list and avoid an extra enclosing directory. This implementation does not stage files into SFM or submit anything to Steam.
 
 ## Acceptance boundary
+
+**Automatic waiting and the new process check (Stage 1, 2026-12-27):** implemented in source and tested offline only (`QUALIFICATION.md`, last section). They are not in any published Setup, and have not been built, tested with real SFM or Steam, or released. The published v1.1.0 Setup asks you to close SFM before choosing **Install**.
 
 **v1.1.0 update:** prepared and verified offline (`QUALIFICATION.md`, section "v1.1.0 update"); the native upgrade and uninstall acceptance and the Workshop upload are pending. The Workshop item still distributes the v1.0.0 payload until then.
 

@@ -10,9 +10,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from workshop_installer import core, release
+from updater.sfm_character_tools_updater.process_gate import ProcessStatus
 
 
-class DisposableInstallTests(unittest.TestCase):
+class DisposableCase(unittest.TestCase):
+    """The prepared release and one disposable game folder per test. Holds no tests itself."""
+
     @classmethod
     def setUpClass(cls):
         source = os.environ.get("SCT_V1_RELEASE_ZIP")
@@ -69,6 +72,8 @@ class DisposableInstallTests(unittest.TestCase):
         p = core._state_path(self.game, "backups")
         return list(p.iterdir()) if p.exists() else []
 
+
+class DisposableInstallTests(DisposableCase):
     def test_full_release_install_and_remove(self):
         # Main tools and inert toolbar files must install with no Autoinit or
         # interpretable gameinfo configuration at all.
@@ -226,7 +231,7 @@ class DisposableInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(core.Refusal, "since consent"):
             core.install(self.game, self.prepared, summary["snapshot"])
         for status in ("RUNNING", "UNKNOWN"):
-            with mock.patch.object(core, "process_status", return_value=(status, "test")):
+            with mock.patch.object(core, "process_status", return_value=ProcessStatus(status, "test")):
                 with self.assertRaises(core.ProcessRefusal) as refusal:
                     self.install()
                 self.assertEqual(refusal.exception.status, status)
