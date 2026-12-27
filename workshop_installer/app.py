@@ -60,7 +60,8 @@ class InstallRequest:
         self.shown = None
 
     def content(self):
-        return self.prepared.package, dict(self.prepared.files), dict(self.snapshot)
+        return (self.prepared.package, dict(self.prepared.files), dict(self.snapshot),
+                dict(getattr(self.snapshot, "directories", {})))
 
     def current(self, setup):
         return (setup.game == self.game and setup.prepared is self.prepared and
@@ -219,7 +220,8 @@ class SetupWindow:
             detail = str(exc)
         backup = getattr(exc, "saved_backup", None) or (operation or {}).get("backup")
         return {"failure": exc, "operation": operation, "record_unreadable": unreadable,
-                "detail": detail, "backup": backup}
+                "detail": detail, "backup": backup,
+                "backup_status": core.backup_status(self.game, backup) if backup else None}
 
     def inspect(self):
         core._legacy_record_clear(self.game)
@@ -235,7 +237,9 @@ class SetupWindow:
                     detail = str(exc)
                 if not available:
                     detail += "\nRequired package SHA-256: " + operation["package"]
-            return {"operation": operation, "available": available, "detail": detail.strip()}
+            backup = operation.get("backup")
+            return {"operation": operation, "available": available, "detail": detail.strip(),
+                    "backup_status": core.backup_status(self.game, backup) if backup else None}
         removal = core.removal_preview(self.game)
         record = core._current_record(self.game)
         existing = bool(record or any(h is not None for p, h in removal.items() if core._program_path(p)))
@@ -274,6 +278,8 @@ class SetupWindow:
                 "installation" if install else "removal")
             if install and not state["available"]:
                 message = "Restore the exact Workshop package used for this unfinished installation, then reopen Setup."
+            if state.get("backup_status") not in (None, "available"):
+                message = self.backup_unavailable(op["backup"], state["backup_status"], True)
             self.page("Installation incomplete" if install else "Removal incomplete", message,
                       buttons, destination=True, details=state["detail"])
             return
@@ -315,7 +321,7 @@ class SetupWindow:
         exc, op = failure["failure"], failure["operation"]
         buttons = [("Back to Setup", self.refresh), ("Close", self.close)]
         detail = failure["detail"]
-        backup = failure.get("backup")
+        backup, status = failure.get("backup"), failure.get("backup_status")
         if failure["record_unreadable"]:
             title = "Setup cannot determine whether installation is complete"
             message = "The operation record could not be read. Keep SFM closed and preserve the installation records. Open Details for the error."
@@ -347,9 +353,10 @@ class SetupWindow:
             message += "\n\n%s\n\n%s\n\nThen click Back to Setup to try again." % (CLOSE_SFM, STEAM)
         elif op:
             title = "Removal incomplete" if op["kind"] == "uninstall" else "Installation incomplete"
-            message = ("Some files may already have been %s. Keep Source Filmmaker and the SDK Launcher closed. "
-                       "Return to Setup to review and finish the recorded operation." %
+            message = ("Some files may already have been %s. Keep Source Filmmaker and the SDK Launcher closed." %
                        ("removed" if op["kind"] == "uninstall" else "replaced"))
+            if not backup or status == "available":
+                message += " Return to Setup to review and finish the recorded operation."
         elif self.attempt == "installation":
             title = "Installation did not start"
             message = ("No installed files were changed. Open Details for the error. "
@@ -357,9 +364,11 @@ class SetupWindow:
         else:
             title = "Setup could not complete this action"
             message = "Open Details for the error. Return to Setup to review the installation before trying again."
-        if backup:
+        if backup and status == "available":
             message += "\n\n" + self.backup_saved(backup)
             buttons.insert(0, ("Open Backup Folder", self.open_backups))
+        elif backup:
+            message += "\n\n" + self.backup_unavailable(backup, status, bool(op))
         self.page(title, message, buttons, details=detail)
 
     def show_details(self):
@@ -368,6 +377,18 @@ class SetupWindow:
 
     def backup_saved(self, backup):
         return "Your previous Animation Groups file was backed up to:\nusermod/%s/%s" % (core.BACKUP_REL, backup["name"])
+
+    def backup_unavailable(self, backup, status, unfinished):
+        """Never call a backup saved unless it was verified just now."""
+        problem = {"missing": "is missing", "changed": "has changed since it was saved"}.get(
+            status, "could not be checked")
+        text = "The backup recorded for your previous Animation Groups file %s:\nusermod/%s/%s" % (
+            problem, core.BACKUP_REL, backup["name"])
+        if unfinished:
+            text += ("\n\nThe installation is still unfinished, and Setup cannot finish it without the original backup. "
+                     "Do not delete anything. Restore the original backup file to that location if you have a copy, "
+                     "or seek recovery assistance.")
+        return text
 
     def open_backups(self):
         os.startfile(str(core._state_path(self.game, "backups")))
@@ -392,6 +413,9 @@ class SetupWindow:
         report = core.process_status()
         if self.request is not request:
             return  # The request ended while Windows was answering; its result means nothing now.
+        if request.deadline is not None and self.clock() >= request.deadline:
+            self.expired(request)  # An answer that arrives too late is not used, whatever it says.
+            return
         if report[0] == "CLEAR":
             request.clear += 1
             if request.deadline is None or request.clear >= CLEAR_SAMPLES:
@@ -410,10 +434,16 @@ class SetupWindow:
 
     def dispatch(self, request):
         self.request = None  # Used up before anything else happens.
-        if not request.current(self):
+        changed = "" if request.current(self) else "The request no longer matches what was reviewed."
+        if not changed:
+            try:
+                core.check_destination(request.game, request.snapshot)
+            except Exception as exc:
+                changed = str(exc)
+        if changed:
             self.page("Review the installation again",
                       "The installation Setup was asked to perform has changed. It did not start and nothing was changed.",
-                      [("Back to Setup", self.refresh), ("Close", self.close)])
+                      [("Back to Setup", self.refresh), ("Close", self.close)], details=changed)
             return
         if request.deadline is not None and self.clock() >= request.deadline:
             self.expired(request)

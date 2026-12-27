@@ -327,3 +327,30 @@ Authority: `updater_qualification/design/OWNER_DECISION_2026-12-27_INSTALLATION_
 | 22 deliberate defects in the detector and the wait | 20 detected | The other two remove duplicate safeguards whose counterpart was detected |
 
 **Known limits.** `run_l1.py` cannot stage its software fixture from this repository, because its specification pins the v1.0.0 Character Preset Manager; that was already so at the base commit. Real SFM, the real SDK Launcher, Steam's Running and Stop behaviour, a non-English Windows installation, and the frozen `SCT_Setup.exe` are untested and remain Stage 3 evidence.
+
+## Stage 1 focused corrections C1 to C4 (offline source and tests only)
+
+Authority: the Owner's Stage 1 Focused Corrections authorization, after Astra's independent review of `d849bd47…` (**ACCEPT WITH CONDITIONS**). The section above describes that commit and is unchanged. **Not built, not run with real SFM or Steam, not installed, not released.** No Stage 2 work is included.
+
+| Item | Correction | Deciding tests (all PASS) |
+|---|---|---|
+| C1 physical destination | The review records the Windows volume and file ID of the game folder and of every folder leading to a managed path; an absent folder is recorded as absent, under its existing parents. Setup compares them before handoff. `core.install` compares them before creating its lock file, again under the lock, and after the backup. Changed or unidentifiable means refusal and a fresh review | `test_waiting_disposable`: exchanged_folders, unchanged_or_returned_folder (control), absent_folders, folder_that_cannot_be_identified, folder_exchanged_inside_the_operation; `test_waiting`: unconfirmed_destination |
+| C2 diagnostics | Blockers seen before a read exception, the entry limit or a failed handle close are kept with their process IDs. The result stays UNKNOWN; the handle is closed once | `test_process_gate`: blockers_seen_before_a_failure |
+| C3 backup status | A recorded backup is verified when it is reported: available, missing, changed or not checkable. Only a verified one is called saved or offers its folder. Recovery refusal and the unfinished record are unchanged | `test_waiting_disposable`: unavailable_backup; `test_waiting`: a_backup_is_called_saved_only_when_verified |
+| C4 expiry | The deadline is checked straight after every process query, before the answer is used | `test_waiting`: any_answer_that_arrives_after_the_deadline |
+| Gate coverage | Tests only, no product change | `test_waiting_disposable`: unknown_at_the_final_installation_gate, every_recovery_gate, every_removal_gate, every_interrupted_removal_gate |
+
+| Suite | Result |
+|---|---|
+| Workshop suite | PASS, 99/99: 50 existing, 28 waiting (25 before), 19 waiting with the real installer (9 before), 2 `workshop_v110_upgrade` kit |
+| Detector | PASS, 16/16 (15 before) |
+| Updater groups A to O, Q, U, X, W2, W3 | PASS, 266 distinct cases (269 result lines; K1 to K3 ran twice), the same cases as before. W4 and P not run |
+| `test_menu_launcher.py` (SFM's Python 2.7) | PASS, 17/17 |
+| `test_production_trust.py` | FAIL, 17/19; the same two historical failures with the same lists as `d849bd47…`, left unresolved |
+| Each correction deliberately removed | 11 of 11 detected |
+
+**Changed expectation.** A folder that appears during the wait is now refused before handoff. `changes_during_the_wait` therefore creates the folder before the review, so that it still tests the file hashes inside the operation.
+
+**Evidence notes on the section above.** The language test requests five languages on one English Windows, where the system messages stayed English; it does not qualify a non-English installation. The logs that Astra found missing (deliberate defects 20/22, menu launcher 17/17) were recreated by reruns on `d849bd47…`.
+
+**Known limits.** A volume that provides no file IDs is refused; the supported boundary is local NTFS. The folder check applies to a pending installation. Manual recovery and removal keep their existing rules and are not bound to a folder identity. The other limits above still apply.

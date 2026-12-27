@@ -59,26 +59,40 @@ class ProcessStatus(tuple):
 
 
 def _snapshot():
-    """One process snapshot: [(process ID, executable name), ...] and the Win32 code that ended it."""
+    """One process snapshot: [(process ID, executable name), ...] and what ended it, which is the Win32
+    code of the last read or, after any other failure, its description. Entries read before a failure
+    are kept as diagnostic evidence; a description can never mean a complete list."""
     snap = _k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snap is None or snap == w32.INVALID_HANDLE_VALUE:
         raise OSError("CreateToolhelp32Snapshot failed: %s" % w32.ename(ctypes.get_last_error()))
     entries = []
     try:
-        entry = PROCESSENTRY32W()
-        read = _k32.Process32FirstW
-        while True:
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ctypes.set_last_error(0)
-            if not read(snap, ctypes.byref(entry)):
-                return entries, ctypes.get_last_error()
-            if len(entries) >= MAX_ENTRIES:
-                raise OSError("the process list did not end after %d entries" % MAX_ENTRIES)
-            entries.append((entry.th32ProcessID, entry.szExeFile))
-            read = _k32.Process32NextW
+        end = _read(snap, entries)
+    except Exception as e:
+        end = "query exception after %d entries: %s" % (len(entries), e)
     finally:
-        if not _k32.CloseHandle(snap):
-            raise OSError("CloseHandle failed: %s" % w32.ename(ctypes.get_last_error()))
+        try:
+            closed = _k32.CloseHandle(snap)
+            failure = w32.ename(ctypes.get_last_error())
+        except Exception as e:
+            closed, failure = False, str(e)
+    if not closed:
+        end = "%sCloseHandle failed: %s" % (end + "; " if isinstance(end, str) else "", failure)
+    return entries, end
+
+
+def _read(snap, entries):
+    entry = PROCESSENTRY32W()
+    read = _k32.Process32FirstW
+    while True:
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ctypes.set_last_error(0)
+        if not read(snap, ctypes.byref(entry)):
+            return ctypes.get_last_error()
+        entries.append((entry.th32ProcessID, entry.szExeFile))
+        if len(entries) > MAX_ENTRIES:
+            raise OSError("the process list did not end after %d entries" % MAX_ENTRIES)
+        read = _k32.Process32NextW
 
 
 def _decide(entries, end):
@@ -90,7 +104,9 @@ def _decide(entries, end):
     blockers.sort(key=lambda b: (BLOCKERS.index(b[0]), b[1]))
     found = ", ".join("%s (process %d)" % b for b in blockers)
     problem = None
-    if end != ERROR_NO_MORE_FILES:
+    if isinstance(end, str):
+        problem = end
+    elif end != ERROR_NO_MORE_FILES:
         problem = "the process list ended unexpectedly after %d entries: %s" % (len(entries), w32.ename(end))
     elif not entries:
         problem = "the process list was empty"

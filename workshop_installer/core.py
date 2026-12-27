@@ -126,6 +126,59 @@ def _validate_game(game):
     return game
 
 
+class ReviewedFiles(dict):
+    """What the user reviewed: {managed path: SHA-256 or None}, plus `directories`, the physical identity of
+    every folder on the way to those paths. Consent covers those folders, not whatever later has their names."""
+
+    def __init__(self, files, directories):
+        super().__init__(files)
+        self.directories = dict(directories)
+
+
+def _directory_identity(path):
+    """The volume serial number and file ID of a real directory; None only if it does not exist."""
+    _plain(path)
+    handle, err = w32.create_file(str(path), w32.FILE_READ_ATTRIBUTES,
+                                  w32.FILE_SHARE_READ | w32.FILE_SHARE_WRITE | w32.FILE_SHARE_DELETE,
+                                  w32.OPEN_EXISTING, w32.FILE_FLAG_BACKUP_SEMANTICS)
+    if handle is None:
+        if err in (2, 3):  # file or path not found
+            return None
+        raise Refusal("Windows could not identify the installation folder %s (%s)" % (path, w32.ename(err)))
+    try:
+        info, identity = w32.std_info(handle), w32.file_id(handle)
+    finally:
+        w32.close(handle)
+    if not info or not info["directory"] or info["delete_pending"] or not identity:
+        raise Refusal("Windows could not identify the installation folder %s" % path)
+    return identity
+
+
+def _directories(game, paths):
+    """Identities of the game folder and of every folder leading to the managed paths. An absent folder is
+    recorded as absent, so a fresh installation is bound to its nearest existing ancestor."""
+    names = {"."}
+    for rel in paths:
+        parts = ("usermod",) + tuple(rel.split("/")[:-1])
+        names |= {"/".join(parts[:i]) for i in range(1, len(parts) + 1)}
+    found = {name: _directory_identity(game / name) for name in sorted(names)}
+    if found["."] is None or found["usermod"] is None:
+        raise Refusal("Windows could not identify the installation folder")
+    return found
+
+
+def check_destination(game, expected, created=()):
+    """Refuse unless the reviewed folders are physically the same ones, and the absent ones still absent.
+    `created` names folders this operation has made itself since the review."""
+    wanted = getattr(expected, "directories", None)
+    if not wanted:
+        raise Refusal("The reviewed installation folder is unknown since consent. Review the installation again.")
+    for name, identity in wanted.items():
+        found = _directory_identity(Path(game) / name)
+        if found != identity and not (identity is None and name in created):
+            raise Refusal("The installation folder changed since consent (%s). Review the installation again." % name)
+
+
 def _autoinit_mounts(game):
     """Read only ordinary Game mounts from the installation's SearchPaths block."""
     config = game / "usermod" / "gameinfo.txt"
@@ -559,13 +612,18 @@ def preview(game, prepared):
     _legacy_record_clear(game)
     if _operation(game):
         raise Refusal("An unfinished Setup operation must be completed first.")
+    before = _directories(game, prepared.files)
     entries, programs = _classify(game, prepared)
+    # The installer's own state folders are destinations too.
+    directories = _directories(game, [e["path"] for e in entries] + [STATE_REL + "/operation.json", BACKUP_REL + "/x"])
+    if any(directories[name] != identity for name, identity in before.items()):
+        raise Refusal("The installation folder changed while it was being checked. Review the installation again.")
     prior = _current_record(game)
     return {"existing": bool(prior or any(e["old"] is not None for e in entries
                                           if _program_path(e["path"]))),
             "installed_version": prior["version"] if prior else None,
             "version": prepared.version, "programs": programs,
-            "snapshot": {e["path"]: e["old"] for e in entries}}
+            "snapshot": ReviewedFiles({e["path"]: e["old"] for e in entries}, directories)}
 
 
 def removal_preview(game):
@@ -697,6 +755,19 @@ def _backup_master(game, expected):
     return {"name": name, "sha256": expected}
 
 
+def backup_status(game, backup):
+    """What is true of a recorded backup now: "available" (verified), "missing", "changed" or "unverifiable"."""
+    try:
+        path = _state_path(game, "backups", backup["name"])
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return "missing"
+        return "available" if _existing_hash(path) == backup["sha256"] else "changed"
+    except Exception:
+        return "unverifiable"
+
+
 def _verify_backup(game, record):
     backup = record.get("backup")
     if backup:
@@ -785,9 +856,12 @@ def install(game, prepared, expected_snapshot):
     game = _validate_game(game)
     _legacy_record_clear(game)
     _check_sources(prepared)
+    check_destination(game, expected_snapshot)  # before even the lock file is created
     _process_clear()
     with _Lock(game), _LegacyLock(game):
         _process_clear()
+        # Repeated under the lock, whose open file keeps Windows from renaming cfg or its parents.
+        check_destination(game, expected_snapshot)
         _updater_records_clear(game)
         if _operation(game):
             raise Refusal("Finish the interrupted Setup operation before starting another.")
@@ -798,6 +872,7 @@ def install(game, prepared, expected_snapshot):
         try:
             # Recheck all consented destinations after the backup, before program writes.
             _matches_snapshot(_classify(game, prepared)[0], expected_snapshot)
+            check_destination(game, expected_snapshot, ("usermod/" + STATE_REL, "usermod/" + BACKUP_REL))
             record = {"schema": STATE_SCHEMA, "kind": "install", "id": uuid.uuid4().hex,
                       "package": prepared.package, "version": prepared.version,
                       "files": dict(prepared.files), "programs": programs,

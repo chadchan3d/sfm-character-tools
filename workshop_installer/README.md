@@ -18,7 +18,7 @@ If Source Filmmaker (`sfm.exe`) or the SDK Launcher (`qsdklauncher.exe`) is runn
 - While waiting, nothing is locked, backed up, recorded or written. Setup never closes SFM, the SDK Launcher or Steam.
 - After about 10 seconds the page adds that a closed program may need more time to finish closing.
 - **Cancel**, closing Setup, five minutes of waiting, or a check that Windows cannot complete ends the request. Nothing resumes it later; choose the action again.
-- One click allows one installation. If the package, destination or reviewed files change while Setup waits, it stops and asks for a new review.
+- One click allows one installation. If the package, destination or reviewed files change while Setup waits, it stops and asks for a new review. The destination is the physical folder you reviewed: a different folder put at the same path is refused, even if its files are identical. A folder Windows cannot identify is refused too.
 
 The installer itself checks again before taking its locks, while holding them and before replacing the first file. If SFM returns at one of those points, Setup stops, reports what had already happened, including the location of any backup, and does not try again on its own.
 
@@ -40,7 +40,7 @@ The two menu entries remain separate: the Workshop entry supplies installation/u
 
 ## Interruption and removal
 
-An interrupted installation is completed from the exact verified package used to begin it. Close SFM and the SDK Launcher, run Setup again and choose **Finish Installation**; closing them does not continue it automatically. If that package is absent, obtain it again. Setup does not restore an older program version, retain previous application binaries, or claim that a multi-file update is atomic. If a destination file changed after the interruption, Setup identifies it and stops automatic recovery. Preserve the change and seek recovery assistance; Setup will not overwrite it on retry. The original TXT backup is never overwritten on retry.
+An interrupted installation is completed from the exact verified package used to begin it. Close SFM and the SDK Launcher, run Setup again and choose **Finish Installation**; closing them does not continue it automatically. Setup calls the original TXT backup saved only after checking it. If that backup is missing, changed or unreadable, Setup says so and cannot finish until the original is restored. If that package is absent, obtain it again. Setup does not restore an older program version, retain previous application binaries, or claim that a multi-file update is atomic. If a destination file changed after the interruption, Setup identifies it and stops automatic recovery. Preserve the change and seek recovery assistance; Setup will not overwrite it on retry. The original TXT backup is never overwritten on retry.
 
 Uninstall removes known programs, dependencies, both button files, installed menu entries, the manifest and recognized sidecars. It keeps the TXT, TXT backups, unrelated files, and existing updater records and independent backups. Modified program files are included in the explicit removal consent. Shared directories are never recursively deleted.
 

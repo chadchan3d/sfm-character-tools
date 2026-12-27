@@ -140,6 +140,8 @@ class FakeKernel:
     def CloseHandle(self, handle):
         self.closed.append(handle)
         ctypes.set_last_error(6)
+        if isinstance(self.closes, Exception):
+            raise self.closes
         return self.closes
 
 
@@ -170,6 +172,25 @@ class SnapshotTests(unittest.TestCase):
             with self.subTest(case=name):
                 report = self.run_with(kernel)
                 self.assertEqual((report[0], kernel.closed), ("UNKNOWN", closed), report)
+
+    def test_blockers_seen_before_a_failure_are_kept(self):
+        seen, blockers = [ME, (9, "sfm.exe"), (8, "QSDKLauncher.exe")], (("sfm.exe", 9), ("qsdklauncher.exe", 8))
+        for name, kernel, limit, reason in (
+                ("read raises", FakeKernel(seen + OTHERS, crash=3), None, "simulated read fault"),
+                ("read fails", FakeKernel(seen, end=299), None, "ended unexpectedly"),
+                ("too many entries", FakeKernel(seen + OTHERS * 5), 3, "did not end"),
+                ("handle cannot be closed", FakeKernel(seen + OTHERS, close=False), None, "CloseHandle failed"),
+                ("closing raises", FakeKernel(seen + OTHERS, close=OSError("close fault")), None, "close fault"),
+                ("read raises, then closing fails", FakeKernel(seen + OTHERS, crash=3, close=False), None, "read fault; CloseHandle")):
+            with self.subTest(case=name), mock.patch.object(process_gate, "MAX_ENTRIES", limit or process_gate.MAX_ENTRIES), \
+                    mock.patch.object(process_gate, "_k32", kernel):
+                report = process_gate.process_status()
+                self.assertEqual((report[0], report.blockers, kernel.closed), ("UNKNOWN", blockers, [77]))
+                self.assertIn(reason, report[1])
+                self.assertIn("it did show sfm.exe (process 9), qsdklauncher.exe (process 8)", report[1])
+                kernel.entries, kernel.sizes = seen + OTHERS * 5, []
+                with self.assertRaises(Stop):
+                    process_gate.gate("pre-lock")
 
     def test_an_enumeration_that_never_ends_is_unknown(self):
         kernel = FakeKernel([ME] * 60)

@@ -55,6 +55,9 @@ class WaitingCase(unittest.TestCase):
         patcher = mock.patch.object(core, "install", return_value={"backup": None})
         self.install = patcher.start()
         self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(core, "check_destination")  # real folders: test_waiting_disposable.py
+        self.destination = patcher.start()
+        self.addCleanup(patcher.stop)
         for name in ("_Lock", "_LegacyLock", "_backup_master", "_write_json", "recover", "uninstall"):
             patcher = mock.patch.object(core, name, side_effect=AssertionError(name + " must not run"))
             patcher.start()
@@ -302,6 +305,39 @@ class DisarmTests(WaitingCase):
         self.assertEqual(self.title(), "Setup stopped waiting")
         self.assert_disarmed()
 
+    def test_any_answer_that_arrives_after_the_deadline_expires_the_request(self):
+        for late in (CLEAR, EDITOR, LAUNCHER, UNKNOWN):
+            for first in (EDITOR, CLEAR):  # the late answer is the first or the second in a row
+                with self.subTest(late=late[1], previous=first[0]):
+                    self.review()
+                    self.start_waiting(EDITOR, first)
+                    self.tick()
+                    self.now = self.setup.request.deadline - 0.01
+
+                    def slow():
+                        self.now += 0.02
+                        return late
+                    with mock.patch.object(core, "process_status", slow):
+                        self.tick(0)
+                    self.assertEqual(self.title(), "Setup stopped waiting")
+                    self.assertEqual(labels(self.window), {"Back to Setup", "Close"})  # no Try Again
+                    self.assert_disarmed()
+
+    def test_unconfirmed_destination_folder_stops_the_handoff(self):
+        for error in (core.Refusal("The installation folder changed since consent"), OSError("device not ready")):
+            for reports in ((CLEAR,), (EDITOR, CLEAR)):
+                with self.subTest(error=str(error), reports=len(reports)):
+                    self.review()
+                    self.detect(*reports)
+                    self.destination.side_effect = error
+                    self.click("Update / Reinstall")
+                    self.tick()
+                    self.tick()
+                    self.assertEqual(self.title(), "Review the installation again")
+                    self.assertIn(str(error), self.setup.details)
+                    self.assertNotIn("Try Again", labels(self.window))
+                    self.assert_disarmed()
+
     def test_results_that_arrive_after_the_request_ended_are_ignored(self):
         for end in (lambda: self.click("Cancel"), lambda: setattr(self.setup, "request", None),
                     lambda: self.setup.page("Other page", "text", [])):
@@ -443,7 +479,8 @@ class PageTests(WaitingCase):
                 if name.startswith("stopped between"):
                     failure.saved_backup = backup
                 self.setup.attempt = "installation"
-                with mock.patch.object(core, "_operation", return_value=op):
+                with mock.patch.object(core, "_operation", return_value=op), \
+                        mock.patch.object(core, "backup_status", return_value="available"):
                     self.setup.error(self.setup.failure(failure))
                 self.assertEqual(self.title(), title)
                 for text in present:
@@ -451,6 +488,25 @@ class PageTests(WaitingCase):
                 for text in absent:
                     self.assertNotIn(text, self.text())
                 self.assertEqual("Open Backup Folder" in labels(self.window), saved in present)
+
+    def test_a_backup_is_called_saved_only_when_it_was_verified(self):
+        backup = {"name": "Animation Groups - 2026-12-27T00-00-00Z - 0123abcd.txt", "sha256": "a" * 64}
+        record = {"kind": "install", "backup": backup}
+        for status, text in (("available", "was backed up to:"), ("missing", "is missing:"),
+                             ("changed", "has changed since it was saved:"), ("unverifiable", "could not be checked:"),
+                             (None, "could not be checked:")):
+            for failure in (core.Refusal("backup"), OSError("disk"), core.ProcessRefusal("UNKNOWN", "x"),
+                            core.RecoveryConflict("cfg/x")):
+                with self.subTest(status=status, failure=type(failure).__name__), \
+                        mock.patch.object(core, "_operation", return_value=record), \
+                        mock.patch.object(core, "backup_status", return_value=status):
+                    self.setup.error(self.setup.failure(failure))
+                    self.assertIn(text, self.text())
+                    self.assertIn(backup["name"], self.text())
+                    good = status == "available"
+                    self.assertEqual("was backed up to" in self.text(), good)
+                    self.assertEqual("Open Backup Folder" in labels(self.window), good)
+                    self.assertEqual("cannot finish it without the original backup" in self.text(), not good)
 
     def test_success_reports_the_backup_and_the_restart_instruction(self):
         self.setup.success({"backup": {"name": "Animation Groups - x.txt", "sha256": "a" * 64}})
@@ -543,7 +599,7 @@ class RealLoopTests(unittest.TestCase):
         leftover = wt.MSG()  # Windows disposed of by earlier tests leave WM_QUIT on this thread.
         while user32.PeekMessageW(ctypes.byref(leftover), None, 0, 0, 1):
             pass
-        with mock.patch.object(core, "install", install), \
+        with mock.patch.object(core, "install", install), mock.patch.object(core, "check_destination"), \
                 mock.patch.object(user32, "ShowWindow", lambda handle, how: real_show(handle, 4)):
             setup.window.run(shown)
         self.assertEqual((events["title"], events["end"]), ("Waiting for Source Filmmaker to close", "Installation complete"))

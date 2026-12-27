@@ -1,6 +1,7 @@
 """The Setup wait in front of the real protected installer. Every destination is a disposable directory;
 the detector is scripted, everything else (window, consent, locks, backup, records, recovery) is real."""
 import hashlib
+import shutil
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -135,6 +136,9 @@ class WaitingInstallTests(test_disposable.DisposableCase):
         source = self.prepared.root / "data" / Path(*core.MASTER.split("/"))
         original = source.read_bytes()
         self.addCleanup(source.write_bytes, original)
+        # The folder exists at review, so the new file itself is what the reviewed hashes must catch.
+        self.target(core.BUTTON).parent.mkdir(parents=True)
+        self.click_refresh()
         for name, change, undo, reason in (
                 ("active TXT", lambda: self.write(core.MASTER, b"edited while waiting\n"),
                  lambda: self.write(core.MASTER, b"artist custom TXT\n"), "since consent"),
@@ -174,6 +178,251 @@ class WaitingInstallTests(test_disposable.DisposableCase):
                 self.detect(CLEAR)
                 self.click("Back to Setup")
                 self.finish()
+
+    def exchange(self, folder):
+        """Put an identical but physically different ordinary folder at the same path; returns the original."""
+        aside = folder.with_name(folder.name + "_original")
+        shutil.copytree(folder, folder.with_name(folder.name + "_copy"))
+        folder.rename(aside)
+        folder.with_name(folder.name + "_copy").rename(folder)
+        return aside
+
+    def test_exchanged_folders_are_refused_although_every_file_matches(self):
+        self.write("tools/other tool/readme.txt", b"existing tools folder")
+        self.click_refresh()
+        for name in ("", "usermod", "usermod/cfg", "usermod/scripts/sfm/mainmenu", "usermod/tools"):
+            for reports in ((EDITOR, CLEAR), (CLEAR,)):
+                with self.subTest(folder=name or "game", waited=len(reports) > 1):
+                    snapshot = self.ui.snapshot
+                    self.detect(*reports)
+                    if len(reports) > 1:
+                        self.click("Install")
+                    aside = self.exchange(self.game / name if name else self.game)
+                    before = self.everything()
+                    self.assertEqual(core.preview(self.game, self.prepared)["snapshot"], snapshot)  # files identical
+                    if len(reports) == 1:
+                        self.click("Install")
+                    self.tick()
+                    self.tick()
+                    self.assertIsNone(self.ui.worker)
+                    self.assertEqual(self.title(), "Review the installation again")
+                    self.assertIn("folder changed since consent", self.ui.details)
+                    # The protected operation refuses on its own too, before its lock file.
+                    with self.assertRaisesRegex(core.Refusal, "folder changed since consent"):
+                        core.install(self.game, self.prepared, snapshot)
+                    self.assertEqual(self.everything(), before)
+                    self.assertEqual((self.backups(), core._operation(self.game)), ([], None))
+                    shutil.rmtree(aside)
+                    self.click("Back to Setup")
+                    self.finish()
+        self.wait_then_dispatch(CLEAR)  # a fresh review of the new folder is valid
+        self.assertEqual(self.title(), "Installation complete")
+
+    def click_refresh(self):
+        self.detect(CLEAR)
+        self.ui.refresh()
+        self.finish()
+
+    def test_unchanged_or_returned_folder_still_installs(self):
+        """Control: the same physical folder, even after a rename away and back, keeps the consent valid."""
+        self.detect(EDITOR, CLEAR)
+        self.click("Install")
+        user = self.game / "usermod"
+        user.rename(self.game / "elsewhere")
+        (self.game / "elsewhere").rename(user)
+        self.tick()
+        self.tick()
+        self.finish()
+        self.assertEqual(self.title(), "Installation complete")
+
+    def test_absent_folders_are_bound_to_their_existing_parent(self):
+        bound = self.ui.snapshot.directories
+        self.assertIsNone(bound["usermod/tools"])
+        self.assertIsNone(bound["usermod/" + core.STATE_REL])
+        self.assertTrue(bound["."] and bound["usermod"] and bound["usermod/cfg"])
+        self.detect(EDITOR, CLEAR)
+        self.click("Install")
+        (self.game / "usermod" / "tools").mkdir()
+        self.tick()
+        self.tick()
+        self.assertEqual(self.title(), "Review the installation again")
+        self.assertEqual((self.backups(), core._operation(self.game)), ([], None))
+
+    def test_folder_that_cannot_be_identified_is_refused(self):
+        before = self.everything()
+        with mock.patch.object(core.w32, "file_id", return_value=None):
+            with self.assertRaisesRegex(core.Refusal, "could not identify"):
+                core.preview(self.game, self.prepared)
+            self.detect(EDITOR, CLEAR)
+            self.click("Install")
+            self.tick()
+            self.tick()
+            self.assertEqual(self.title(), "Review the installation again")
+            with self.assertRaisesRegex(core.Refusal, "could not identify"):
+                core.install(self.game, self.prepared, self.ui.snapshot)
+        with mock.patch.object(core.w32, "create_file", return_value=(None, 5)):
+            with self.assertRaisesRegex(core.Refusal, "could not identify"):
+                core.check_destination(self.game, self.ui.snapshot)
+        with self.assertRaisesRegex(core.Refusal, "since consent"):  # hashes alone are not consent
+            core.install(self.game, self.prepared, dict(self.ui.snapshot))
+        self.assertEqual(self.everything(), before)
+
+    def test_folder_exchanged_inside_the_operation_is_refused(self):
+        """After the first check: before the lock is held, and after the backup."""
+        snapshot, user = self.ui.snapshot, self.game / "usermod"
+        real = core._Lock.__enter__
+
+        def late(lock):
+            shutil.rmtree(self.exchange(user))
+            return real(lock)
+        with mock.patch.object(core._Lock, "__enter__", late), self.assertRaisesRegex(core.Refusal, "folder changed"):
+            core.install(self.game, self.prepared, snapshot)
+        self.assertEqual((self.backups(), core._operation(self.game)), ([], None))
+        self.click_refresh()
+        snapshot, saved = self.ui.snapshot, core._backup_master
+
+        def backup(game, expected):
+            result = saved(game, expected)
+            with self.assertRaises(PermissionError):  # the held lock file pins cfg and its parents
+                user.rename(self.game / "moved")
+            shutil.rmtree(self.exchange(user / "scripts"))
+            return result
+        with mock.patch.object(core, "_backup_master", backup), self.assertRaisesRegex(core.Refusal, "folder changed") as caught:
+            core.install(self.game, self.prepared, snapshot)
+        self.assertEqual(core.backup_status(self.game, caught.exception.saved_backup), "available")
+        self.assertIsNone(core._operation(self.game))
+        self.assertFalse(self.target(core.HELPER).exists())
+
+    def refused(self, label, gate, report, removal, recorded):
+        """One click on `label`, stopped at backend gate `gate`; nothing continues once the programs close."""
+        installed, backups = self.installed(), [(p.name, p.read_bytes()) for p in self.backups()]
+        record = core._operation(self.game)
+        self.detect(*[CLEAR] * (gate - 1) + [report])
+        self.click(label)
+        self.finish()
+        self.assertEqual(self.detector.checks, gate)
+        self.assertEqual(self.title(), "Could not check Source Filmmaker" if report is UNKNOWN else
+                         "Close %s to continue" % app.running(report.blockers))
+        self.assertEqual("stopped because" in self.text(), report is not UNKNOWN)
+        self.assertEqual("No files were %s in this attempt." % ("removed" if removal else "replaced") in self.text(), recorded)
+        self.assertEqual("still needs to be completed" in self.text(), recorded)
+        self.assertEqual("Nothing was changed." in self.text(), not recorded)
+        self.assertEqual("was backed up to" in self.text(), recorded and not removal)
+        self.assertEqual("Try Again" in labels(self.ui.window), False)
+        self.detector.reports = [CLEAR]
+        for _ in range(6):
+            self.tick()
+        self.assertEqual((self.detector.checks, self.ui.worker), (gate, None))
+        self.assertEqual(self.installed(), installed)
+        self.assertEqual([(p.name, p.read_bytes()) for p in self.backups()][:len(backups)], backups)
+        self.assertEqual(core._operation(self.game) is not None, recorded)
+        if record:
+            self.assertEqual(core._operation(self.game), record)
+        self.click("Back to Setup")
+        self.finish()
+
+    def test_unknown_at_the_final_installation_gate(self):
+        before = self.installed()
+        self.wait_then_dispatch(CLEAR, CLEAR, UNKNOWN)
+        self.assertEqual(self.title(), "Could not check Source Filmmaker")
+        for text in ("No files were replaced in this attempt.", "still needs to be completed", self.backups()[0].name):
+            self.assertIn(text, self.text())
+        self.assertNotIn("stopped because", self.text())
+        record, checks = core._operation(self.game), self.detector.checks
+        self.assertEqual((record["kind"], checks), ("install", 6))
+        self.detector.reports = [CLEAR]
+        for _ in range(6):
+            self.tick()
+        self.assertEqual((self.detector.checks, self.installed(), core._operation(self.game)), (checks, before, record))
+        self.assertEqual(self.backups()[0].read_bytes(), b"artist custom TXT\n")
+
+    def test_every_recovery_gate(self):
+        self.wait_then_dispatch(CLEAR, CLEAR, EDITOR)
+        self.click("Back to Setup")
+        self.finish()
+        for gate in (1, 2, 3):
+            for report in (EDITOR, LAUNCHER, UNKNOWN):
+                with self.subTest(gate=gate, report=report[1]):
+                    self.refused("Finish Installation", gate, report, False, True)
+        self.detect(CLEAR)
+        self.click("Finish Installation")
+        self.finish()
+        self.assertEqual(self.title(), "Installation complete")
+
+    def removal_gates(self, interrupted):
+        self.install()
+        self.click_refresh()
+        if interrupted:
+            self.click("Uninstall")
+            self.finish()
+            self.refused("Uninstall", 3, EDITOR, True, True)
+        for gate in (1, 2, 3):
+            for report in (EDITOR, UNKNOWN):
+                with self.subTest(gate=gate, report=report[1]):
+                    if not interrupted:
+                        self.detect(CLEAR)
+                        self.click("Uninstall")
+                        self.finish()
+                    self.refused("Finish Uninstall" if interrupted else "Uninstall", gate, report, True,
+                                 interrupted or gate == 3)
+                    if not interrupted and gate == 3:  # start the next case from a removal that has no record
+                        core._state_path(self.game, "operation.json").unlink()
+                        self.click_refresh()
+        self.detect(CLEAR)
+        if not interrupted:
+            self.click("Uninstall")
+            self.finish()
+        self.click("Finish Uninstall" if interrupted else "Uninstall")
+        self.finish()
+        self.assertEqual(self.title(), "Character Tools removed")
+        self.assertEqual([p.read_bytes() for p in self.backups()], [b"artist custom TXT\n"])
+        self.assert_user_files_kept()
+
+    def test_every_removal_gate(self):
+        self.removal_gates(False)
+
+    def test_every_interrupted_removal_gate(self):
+        self.removal_gates(True)
+
+    def test_unavailable_backup_is_never_reported_as_saved(self):
+        self.wait_then_dispatch(CLEAR, CLEAR, EDITOR)
+        backup, record, before = self.backups()[0], core._operation(self.game), self.installed()
+        self.assertIn("was backed up to:", self.text())  # control: verified and available
+        original = backup.read_bytes()
+
+        def deny(path):
+            raise PermissionError("access denied")
+        for status, change, text, patch in (
+                ("missing", backup.unlink, "is missing:", None),
+                ("changed", lambda: backup.write_bytes(b"edited backup"), "has changed since it was saved:", None),
+                ("unverifiable", lambda: None, "could not be checked:", deny)):
+            with self.subTest(status=status):
+                self.detect(CLEAR)
+                change()
+                real = core.digest_file
+                fake = (lambda p: deny(p) if Path(p) == backup else real(p)) if patch else real
+                with mock.patch.object(core, "digest_file", fake):
+                    self.assertEqual(core.backup_status(self.game, record["backup"]), status)
+                    self.click("Back to Setup")
+                    self.finish()
+                    pages = [self.text()]
+                    self.click("Finish Installation")
+                    self.finish()
+                    pages.append(self.text())
+                self.assertEqual(self.title(), "Installation incomplete")
+                for page in pages:
+                    self.assertIn(text, page)
+                    self.assertIn(backup.name, page)
+                    self.assertIn("cannot finish it without the original backup", page)
+                    self.assertNotIn("was backed up to", page)
+                self.assertNotIn("Open Backup Folder", labels(self.ui.window))
+                self.assertEqual((self.installed(), core._operation(self.game)), (before, record))
+                backup.write_bytes(original)
+        self.click("Back to Setup")
+        self.finish()
+        self.click("Finish Installation")
+        self.finish()
+        self.assertEqual(self.title(), "Installation complete")
 
     def test_late_refusal_after_backup_is_reported_and_recovered_only_by_hand(self):
         before = self.installed()

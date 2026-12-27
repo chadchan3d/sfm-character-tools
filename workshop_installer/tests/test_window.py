@@ -136,9 +136,11 @@ class WindowTests(unittest.TestCase):
         prepared = core.Prepared("disposable", {core.MASTER: "new"}, "sidecar")
         setup.prepared = prepared
         with mock.patch.object(core, "process_status", return_value=ProcessStatus("CLEAR", "test")), \
+                mock.patch.object(core, "check_destination") as destination, \
                 mock.patch.object(core, "install", return_value={"backup": None}) as install:
             setup.install()
             self.complete(setup)
+        destination.assert_called_once_with(setup.game, snapshot)
         install.assert_called_once_with(setup.game, prepared, snapshot)
         self.assertEqual(caption(setup.window.children[0]), "Installation complete")
         self.assertEqual(labels(setup.window), {"Close"})
