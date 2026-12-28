@@ -62,3 +62,48 @@ UNKNOWN answers. The final results above are from after these corrections.
 - If writing a backup fails partway, the incomplete file stays in the Backups folder. It is never reused or reported as a backup.
 - An unexpected program error after the backup is reported without naming the backup.
 - `run_l1.py` still cannot stage its software fixture from this repository. The accepted fixture was reused, as in Stage 1.
+
+## Stage 2 focused corrections C1 to C4 (offline source and tests only)
+
+Authority: the Owner's Stage 2 Focused Corrections authorization, after Astra's independent review of `ff234d28…`
+(**ACCEPT WITH CONDITIONS**). The sections above describe that commit and are unchanged; where they differ, this section
+is current. **Not built, not run with real SFM or Steam, not installed, not released.** The findings were taken from the
+text of the authorization. Astra's separate review document was not available to the implementer.
+
+| Item | Correction | Deciding tests |
+|---|---|---|
+| C1 authorization | A preparation reports the SHA-256 of its `prepared.json`. `install` requires it (`--prepared-sha`) and refuses any other record. The confirmed TXT must also be the one the preparation recorded, before consent or any exception to it is considered | Z1, Z2 (with controls), Z4 |
+| C2 reporting | The backend result has a `replacement` state: `not_started`, `restored`, `complete` or `uncertain`. It and the verified backup's details survive any catchable exception. After any failure that may have left a transaction, the window reads the installation status before it offers an action. A worker that ends without a result is reported as uncertain. A backup is verified again when it is reported: available, missing, changed or not checkable | Z3, Z5, Z6 |
+| C3 ownership | A worker belongs to the operation that started it until its result has been used once. Nothing can start over an unused result. Close shows the unread result of an update or a recovery and leaves the window open; the next Close closes it. An unread preparation is removed | Z7 |
+| C4 responsiveness | The final file check runs on a background thread with size limits, a 30 second limit and a stop signal. Cancel, Close and expiry work meanwhile, and a late answer is ignored. The worker's own checks are unchanged | Z8 |
+
+The transaction schema, move order, recovery rules and backup rules are unchanged. `prepared.json` is unchanged too; only
+its digest is reported.
+
+| Check (disposable installations) | Result |
+|---|---|
+| New groups Z, Z2, Z3, Z4 (C1 to C4) | PASS, 54/54 |
+| Groups V, Y and Y2 | PASS, 82/82 |
+| Updater groups A to K, M, N, O, Q, U, W, W3, X | PASS, 264/264 |
+| Detector | PASS, 16/16 |
+| Workshop Setup suite | PASS, 99/99 |
+| Menu launcher | PASS, 17/17 |
+| Removal of 33 safeguards, one at a time (19 earlier, 14 new) | 33 detected, all by an explicit failed assertion |
+| `test_production_trust.py` | FAIL, 16/20: the same four checks as at `ff234d28…` |
+| Groups W4 and P | NOT RUN. Required in Stage 3 |
+
+**Production trust.** The test, its pins and the signed inventories are unchanged. Two failures are historical. The other
+two pin `backend.py` and `recovery.py`, which the Stage 2 authorizations required changing (`recovery.py` is not changed
+again here). The full-patch qualification must decide the new pins.
+
+**Failed attempts.** The full regression gave 399 of 400: U24 pins the window's imports, and the window now uses the
+standard `threading` module. U passed 22/22 after that was allowed. Before it, the first runs of Y, Y2, Z and Z2 failed
+because the harness did not wait for the background check, and because some test edits to `prepared.json` changed nothing.
+Three removals raised exceptions, and one survived, until the tests asserted them directly. Only test files and the
+checksum list changed after the full regression; every changed group was run again (U, Z, Z3, Z4).
+
+**For the Owner and Astra.** (1) `install` now requires `--prepared-sha`; a caller that omits it is refused. (2) Closing
+the window just after an update finishes shows its result first. (3) After an update that ended without a result, the window
+says that a backup may exist but was not confirmed. (4) An exception that no code can catch, such as a killed process, still
+loses the backup details; the file itself stays. (5) If the final file check is still reading a prepared file when the
+request is cancelled, Windows may keep that file, and the window then names what was left.

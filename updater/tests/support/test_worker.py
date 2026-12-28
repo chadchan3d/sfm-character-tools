@@ -8,6 +8,10 @@ Wraps the product worker (sfm_character_tools_updater.worker) and, for this one 
   * substitutes the A3 process snapshot (--inject process=FORM, or process_seq with
     forms separated by `||`, one per snapshot, the last repeating);
   * injects a candidate-write fault (--inject candidate_write_error=CODE);
+  * raises an ordinary exception at a barrier (--inject raise_at=NAME or NAME:MemoryError), refuses the
+    creation of a transaction journal (journal_create_error=CODE), fails the numbered file moves
+    (rename_fail=N,M), reports a problem in the final verification (verify_final=TEXT) or makes the
+    check after it raise (correspondence_raises=TEXT). These replace functions in this process only;
   * enables the Win32 call trace and adds it, with the barrier log, to the result;
   * trusts a TEST signing key (--trust-key HEX, Ed25519 raw public key) through the test-only
     seam hooks.extra_trusted_keys; the product's own trust table is never changed;
@@ -36,12 +40,13 @@ from urllib.parse import urlsplit
 UPDATER = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, UPDATER)
 
-from sfm_character_tools_updater import hooks, official, process_gate, w32, worker  # noqa: E402
+from sfm_character_tools_updater import backend, hooks, official, process_gate, w32, worker  # noqa: E402
 from sfm_character_tools_updater.layout import resolve_installation  # noqa: E402
 from sfm_character_tools_updater.messages import Stop  # noqa: E402
 
 STOPS = set()
 HOLD = {}
+RAISE = {}
 PASSED = []
 TOKEN = [None]
 BARRIER_TIMEOUT = [120.0]
@@ -68,6 +73,8 @@ def make_rewrite(base):
 def barrier(name):
     """Exact-token, fail-closed: only `GO <name> <token>` continues."""
     PASSED.append(name)
+    if name in RAISE:
+        raise RAISE[name]("injected at %s" % name)
     if name in HOLD.get("names", ()):
         with open(HOLD["marker"], "x", encoding="ascii") as f:
             f.write("%s %d\n" % (name, os.getpid()))
@@ -120,6 +127,38 @@ def make_query(forms):
     return query
 
 
+def journal_create_error(code):
+    real = w32.create_file
+
+    def create_file(path, access, share, disposition, *a, **kw):
+        if disposition == w32.CREATE_NEW and os.path.basename(path) == "journal":
+            return None, int(code)
+        return real(path, access, share, disposition, *a, **kw)
+    w32.create_file = create_file
+
+
+def rename_fail(numbers):
+    real, bad, n = w32.rename_by_handle, {int(x) for x in numbers.split(",")}, [0]
+
+    def rename_by_handle(*a, **kw):
+        n[0] += 1
+        return (False, 5) if n[0] in bad else real(*a, **kw)
+    w32.rename_by_handle = rename_by_handle
+
+
+def verify_final(text):
+    backend.verify_final = lambda *a, **kw: [{"problem": text}]
+
+
+def correspondence_raises(text):
+    def verify_correspondence(layout):
+        raise RuntimeError(text)
+    backend.verify_correspondence = verify_correspondence
+
+
+FAULTS = {f.__name__: f for f in (journal_create_error, rename_fail, verify_final, correspondence_raises)}
+
+
 def norm(p):
     p = os.path.abspath(p)
     if p.startswith("\\\\?\\"):
@@ -163,6 +202,11 @@ def main(argv):
             hooks.candidate_write_error = int(v)
         elif k == "backup_write_error":
             hooks.backup_write_error = int(v)
+        elif k == "raise_at":
+            name, _, kind = v.partition(":")
+            RAISE[name] = MemoryError if kind == "MemoryError" else RuntimeError
+        elif k in FAULTS:
+            FAULTS[k](v)
         else:
             raise SystemExit("unknown injection %r" % k)
     if query is not None:

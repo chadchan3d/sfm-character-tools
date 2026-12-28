@@ -18,6 +18,7 @@ L-1 equivalence table.
 """
 import json
 import os
+import traceback
 import uuid
 
 from . import PREP_SCHEMA, hooks, official, user_backup, w32
@@ -333,13 +334,14 @@ def _stage(layout, files, check):
 
 def _finish(sdir, record, res, message):
     note = res.pop("process_note")
-    ok, err = w32.write_new_file(os.path.join(sdir, "prepared.json"),
-                                 json.dumps(record, sort_keys=True, indent=1).encode("utf-8"))
+    data = json.dumps(record, sort_keys=True, indent=1).encode("utf-8")
+    ok, err = w32.write_new_file(os.path.join(sdir, "prepared.json"), data)
     if not ok:
         raise Stop("REFUSED", "NOTHING", reason="staging write failed", error=w32.ename(err))
     if note:
         message = "%s %s" % (message, MESSAGES[note + "_NOTE"])
-    res.update(prepid=record["prepid"], confirm_sha=record["destination"]["master_sha256"],
+    # The reviewed preparation is exactly these bytes: install() takes their digest and accepts no others.
+    res.update(prepid=record["prepid"], prepared_sha256=sha(data), confirm_sha=record["destination"]["master_sha256"],
                workflow=record["workflow"], kind=record["kind"], candidate=record["candidate"],
                source=record["source"], destination=record["destination"],
                consent_required=record["consent_required"], outcome="PREPARED", message=message)
@@ -453,12 +455,16 @@ def prepare_official(layout, package_dir, allow_older=False):
     return _finish(sdir, record, res, msg)
 
 
-def load_prepared(layout, prepid):
-    """The staged record and the exact bytes it names; any mismatch: prepare again. An official
+def load_prepared(layout, prepid, prepared_sha):
+    """The staged record, whose own bytes must have the digest `prepared_sha` reported by the preparation, and
+    the exact bytes it names; any mismatch: prepare again. An official
     preparation is re-authenticated from its staged descriptor and signature."""
     sdir = layout.prepdir(prepid)
     try:
-        rec = json.loads(open(os.path.join(sdir, "prepared.json"), "rb").read().decode("utf-8"))
+        data = open(os.path.join(sdir, "prepared.json"), "rb").read()
+        if sha(data) != prepared_sha:
+            raise ValueError("not the reviewed preparation record")
+        rec = json.loads(data.decode("utf-8"))
         assert isinstance(rec, dict) and rec.get("schema") == PREP_SCHEMA and rec.get("prepid") == prepid
         assert rec.get("workflow") in WORKFLOWS and rec.get("kind") in KINDS
         assert (rec["workflow"], rec["kind"]) in (("rebuild", "rebuild"), ("import", "replace"),
@@ -488,13 +494,29 @@ def load_prepared(layout, prepid):
 
 
 # ---------------------------------------------------------------- installation
-def install(layout, prepid, confirm_sha, accept_replacement=False):
-    """Amendment §2.1 steps 5-7. Returns the result dictionary."""
-    res = {"operation": "install"}
+def _unexpected(res):
+    """Complete the result of an operation that ended in an unexpected exception. What was already
+    established (the replacement state, the transaction, a verified backup) stays in it."""
+    res.update(outcome="ERROR", details={"traceback": traceback.format_exc()},
+               message=MESSAGES["INCOMPLETE" if res["replacement"] == "uncertain" else "ERROR"])
+    return res
+
+
+def install(layout, prepid, prepared_sha, confirm_sha, accept_replacement=False):
+    """Amendment §2.1 steps 5-7. Returns the result dictionary. Its `replacement` says what is known about
+    the installed files: not_started | restored (the original state, verified) | complete (and verified) |
+    uncertain (moves began and neither end state was verified)."""
+    res = {"operation": "install", "replacement": "not_started"}
     try:
         res["process_status"] = gate("pre-lock")
-        rec, body, manifest, staged_txt = load_prepared(layout, prepid)
+        rec, body, manifest, staged_txt = load_prepared(layout, prepid, prepared_sha)
         kind = rec["kind"]
+        # Consent, and every exception to it, was decided for the TXT the preparation observed. No other
+        # TXT can be confirmed for it, whatever the caller supplies.
+        if confirm_sha != rec["destination"]["master_sha256"]:
+            raise Stop("REFUSED", "DESTINATION_CHANGED" if kind == "replace" else "PREPARE_AGAIN",
+                       reason="the confirmed TXT is not the one this preparation was made for",
+                       confirmed=confirm_sha, prepared_for=rec["destination"]["master_sha256"])
         res.update(kind=kind, workflow=rec["workflow"], prepid=prepid)
         if rec["workflow"] == "import":
             # C3: before confirmation takes effect, a changed selection requires a new preview.
@@ -535,13 +557,20 @@ def install(layout, prepid, confirm_sha, accept_replacement=False):
     except Stop as e:
         res.update(outcome=e.outcome, message=MESSAGES[e.message_key], details=e.details)
         return res
+    except Exception:
+        return _unexpected(res)
     res.update(_activate(layout, kind, txt, rec["candidate"]["sidecar"], body, manifest, confirm_sha,
                          rec["destination"].get("folders"), hooks.candidate_write_error))
     # Step 7: everything below runs after every handle was released.
     if res.get("outcome") in ("COMPLETE", "NOOP"):
-        corr = verify_correspondence(layout)
+        try:
+            corr = verify_correspondence(layout)
+        except Exception as e:  # the files are in place: a check that cannot run is an unverified result
+            corr = {"ok": False, "problems": ["verification could not run: %s: %s" % (type(e).__name__, str(e)[:200])]}
         res["correspondence"] = corr
         if not corr["ok"]:
+            if res["outcome"] == "COMPLETE":
+                res["replacement"] = "uncertain"
             res.update(outcome="UNVERIFIED", message=MESSAGES["UNVERIFIED"])
         elif res["outcome"] == "COMPLETE":
             v = (rec.get("official") or {}).get("data_version")
@@ -564,7 +593,7 @@ def install(layout, prepid, confirm_sha, accept_replacement=False):
 
 
 def _activate(layout, kind, txt, name, body, manifest, confirm_sha, reviewed_folders, inject_write_error):
-    res = {"kind": kind}
+    res = {"kind": kind, "replacement": "not_started"}
     lock = None
     held = []
     journal = None
@@ -831,6 +860,9 @@ def _activate(layout, kind, txt, name, body, manifest, confirm_sha, reviewed_fol
         journal.append({"t": "DIR", "dir": "forward"})
         res["plan"] = [{"i": m["i"], "role": m["role"], "src": "/".join(m["src"]),
                         "dst": "/".join(m["dst"])} for m in moves]
+        res["replacement"] = "uncertain"  # from the first move until an end state is verified
+        if kind == "replace":
+            res["user_backup"]["previous_txt_replaced"] = None  # not known
         k, failure = execute(layout, txid, moves, handles, journal, "forward", 0, "act")
         if failure:
             res["forward_failure"] = failure
@@ -845,6 +877,9 @@ def _activate(layout, kind, txt, name, body, manifest, confirm_sha, reviewed_fol
                 journal.append({"t": "CONFLICT", "reason": "post-rollback verification failed"})
                 raise Stop("CONFLICT", "FOLDER_CHANGED", reason="post-rollback verification failed",
                            problems=problems)
+            res["replacement"] = "restored"
+            if kind == "replace":
+                res["user_backup"]["previous_txt_replaced"] = False
             journal.append({"t": "ROLLED_BACK"})
             res.update(outcome="ROLLED_BACK", message=MESSAGES["NOTHING"])
             return res
@@ -856,17 +891,21 @@ def _activate(layout, kind, txt, name, body, manifest, confirm_sha, reviewed_fol
                        problems=problems)
         journal.append({"t": "VERIFIED"})
         journal.append({"t": "COMPLETE"})
+        res["replacement"] = "complete"
         if kind == "replace":
             res["user_backup"]["previous_txt_replaced"] = True
         barrier("complete")
         res.update(outcome="COMPLETE", message=MESSAGES["INSTALLED"])
         return res
     except Stop as e:
-        res.update(outcome=e.outcome, message=MESSAGES[e.message_key], details=e.details)
+        res.update(outcome=e.outcome, details=e.details,
+                   message=MESSAGES["INCOMPLETE" if res["replacement"] == "uncertain" else e.message_key])
         return res
     except hooks.BarrierAbort as e:
         res.update(outcome="STOPPED", message=MESSAGES["STOPPED"], details={"barrier": str(e)})
         return res
+    except Exception:
+        return _unexpected(res)
     finally:
         for h in held:
             w32.close(h)

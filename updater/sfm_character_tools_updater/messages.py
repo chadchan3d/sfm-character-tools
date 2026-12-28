@@ -37,6 +37,9 @@ MESSAGES = {
     "NEEDS_REBUILD": "Your previous files were restored; the data still needs rebuilding.",
     "DEPENDENCY": "Updater components failed verification. Nothing was changed.",
     "STOPPED": "Stopped before completion; nothing reported as installed. Run recovery.",
+    "INCOMPLETE": "The update stopped while files were being replaced, and the result could not be verified. Your "
+                  "animation-group TXT or Character Tools data may already have changed. Close SFM, then recover the "
+                  "installation.",
     "RECOVERY_STOPPED": "Recovery stopped before completion; run recovery again.",
     "ERROR": "Unexpected error; state preserved, not reported as success.",
     # L-2 additions. Each answers: what does this do / what happened to my files / what to do next.

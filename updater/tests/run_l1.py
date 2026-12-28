@@ -409,7 +409,7 @@ KEEP = ("process_status", "noop_verification", "transactions_checked", "correspo
         "network", "offer", "releases", "installed_release", "older_release", "download", "high_water",
         "newer_needs_newer_updater", "conflicting_sequences", "releases_listed", "data_releases", "repository",
         # L-4R / L-5
-        "user_backup", "software")
+        "user_backup", "software", "prepared_sha256", "replacement")
 
 
 def run_op(case, step, args, cfg, stop_at=None, action="go", timeout=900, barrier_timeout=None,
@@ -488,6 +488,8 @@ def run_op(case, step, args, cfg, stop_at=None, action="go", timeout=900, barrie
     for k in KEEP:
         if res and k in res:
             r[k] = res[k]
+    if res and "prepared_sha256" in res:
+        PREPARED_SHA[res["prepid"]] = res["prepared_sha256"]
     if res:
         r["trace_summary"] = classify_trace(cfg, res.get("trace"))
     return r
@@ -499,8 +501,15 @@ def prepare(case, step, cfg, kind, source=None, inject=None):
     return run_op(case, step + "__prep", a, cfg, inject=inject)
 
 
+PREPARED_SHA = {}  # prepid -> the identity of its record, as the preparation reported it
+
+
+def reviewed(prepid):
+    return ["--prepared", prepid, "--prepared-sha", PREPARED_SHA.get(prepid, "0" * 64)]
+
+
 def install(case, step, cfg, prepid, confirm, accept=False, **kw):
-    a = ["install", "--prepared", prepid, "--confirm-sha", confirm] + (["--accept-replacement"] if accept else [])
+    a = ["install"] + reviewed(prepid) + ["--confirm-sha", confirm] + (["--accept-replacement"] if accept else [])
     return run_op(case, step, a, cfg, **kw)
 
 
@@ -1810,7 +1819,7 @@ def group_W():
         steps.append({"step": k, "rc": cp.returncode, "stdout": cp.stdout.strip()[-200:], **jload(outs[k])})
     prep = steps[-1]
     cp = product_worker(["install", "--installation", cfg, "--result", outs["install"], "--prepared", prep["prepid"],
-                         "--confirm-sha", prep["confirm_sha"]], UPDATER)
+                         "--prepared-sha", prep["prepared_sha256"], "--confirm-sha", prep["confirm_sha"]], UPDATER)
     steps.append({"step": "install", "rc": cp.returncode, "stdout": cp.stdout.strip()[-200:], **jload(outs["install"])})
     for k, a in (("status1", ["status"]), ("recover", ["recover"])):
         cp = product_worker(a + ["--installation", cfg, "--result", outs[k]], UPDATER)
@@ -2869,13 +2878,15 @@ def group_W4():
         steps.append({"step": step, "rc": cp.returncode, "net": net, "outcome": r.get("outcome"),
                       "message": r.get("message")})
         outs[step] = r
+        if "prepared_sha256" in r:
+            PREPARED_SHA[r["prepid"]] = r["prepared_sha256"]
         return r
     real0 = PSTAT()
     call("status", ["status"])
     pr = call("prepare_rebuild", ["prepare-rebuild"])
     call("prepare_import", ["prepare-import", "--source", G1_TXT])
     call("prepare_official", ["prepare-official", "--package", pkgdir("L3_s1")])
-    call("install", ["install", "--prepared", pr.get("prepid", ""), "--confirm-sha", pr.get("confirm_sha", "")])
+    call("install", ["install"] + reviewed(pr.get("prepid", "")) + ["--confirm-sha", pr.get("confirm_sha", "")])
     call("recover", ["recover"])
     real1 = PSTAT()
     v = (all(x["net"] == [] for x in steps) and steps[3]["outcome"] == "REFUSED"
@@ -3033,6 +3044,7 @@ class Gui(object):
         self.close_texts = []
         self.opened = []
         self.busy_trace = []
+        self.missing = []
         self.confirm = confirm_close
         argv = test_worker_argv(**kw) if worker_argv == "test" else worker_argv
         self.app = gapp.App(self.root, installations=[cfg], worker_argv=argv, memory_limit=memory_limit, env=ENV,
@@ -3057,13 +3069,20 @@ class Gui(object):
         return True
 
     def settle(self, timeout=900):
-        return self.pump(lambda: self.app.run is None and self.app.screen not in ("busy", "checking"), timeout)
+        # A request whose final file check is running on its own thread is not settled either.
+        return self.pump(lambda: self.app.run is None and self.app.screen not in ("busy", "checking")
+                         and not (self.app.request and self.app.request.check), timeout)
 
     def click(self, key):
         self.app.buttons[key].invoke()
         return self.settle()
 
     def panel(self, key):
+        """Choose a button of the page. A page without it is a finding (`missing`), which gui_case turns
+        into an explicit FAIL instead of an exception."""
+        if key not in self.app.panel_buttons:
+            self.missing.append((key, self.app.screen))
+            return False
         self.app.panel_buttons[key].invoke()
         return self.settle()
 
@@ -3137,7 +3156,9 @@ def gui_case(nm, cfg, g, v, why, views, extra=None):
         if r["worker"].get("peak_job_memory"):
             PEAKS.append({"case": nm, "command": r["step"], "peak": r["worker"]["peak_job_memory"],
                           "limit": r["worker"]["memory_limit"], "outcome": r["outcome"]})
-    rec = {"views": views, "commands": g.commands(), "results": g.results(), "opened": list(g.opened)}
+    rec = {"views": views, "commands": g.commands(), "results": g.results(), "opened": list(g.opened),
+           "missing_buttons": list(g.missing)}
+    v = v and not g.missing
     rec.update(extra or {})
     g.close()
     return finalize_case(nm, cfg, [], "PASS" if v else "FAIL", why if v else "unexpected: %s" % json.dumps(
@@ -3707,7 +3728,8 @@ def group_U():
          and gapp.startup_installations(["--trust-key", "x"]) == gapp.detect_installations()
          and gapp.startup_installations(["--sfm-folder", os.path.dirname(os.path.dirname(os.path.dirname(cfg24)))])[0]
          == os.path.normpath(cfg24)
-         and imports <= {"hashlib", "json", "os", "re", "subprocess", "sys", "time", "tkinter", "..", "..layout",
+         and imports <= {"hashlib", "json", "os", "re", "subprocess", "threading",
+                         "sys", "time", "tkinter", "..", "..layout",
                          "..messages", "..official", "ctypes", "winreg"}
          and cp.stdout.strip() == "[] []" and "process_status" not in main_src and "clock" not in main_src and all(c.returncode == 2 for c in cps))
     R.append(finalize_case(nm, None, [{"imports": sorted(imports), "gui_import_modules": cp.stdout.strip(),
@@ -3924,7 +3946,7 @@ def group_P():
             after_prepare(u)
         act0 = active_set(tree(cfg))
         master_sha = sha_file(os.path.join(cfg, "sfm_defaultanimationgroups.txt"))
-        args_ = ["install", "--prepared", pr.get("prepid", ""), "--confirm-sha", pr.get("confirm_sha", "")]
+        args_ = ["install"] + reviewed(pr.get("prepid", "")) + ["--confirm-sha", pr.get("confirm_sha", "")]
         if kind == "import":
             args_ += ["--accept-replacement"]  # exactly as the GUI's Replace Groups
         st = run_op(nm, "install", args_, cfg)
@@ -4035,12 +4057,14 @@ def group_P():
     real0 = PSTAT()
     cfg = make_install(nm, master="G3", gens=("g1",))
     w = [frozen_worker(nm, "prep_rebuild", ["prepare-rebuild"], cfg)]
-    w.append(frozen_worker(nm, "install_rebuild", ["install", "--prepared", w[0].get("prepid", ""), "--confirm-sha",
+    w.append(frozen_worker(nm, "install_rebuild", ["install", "--prepared", w[0].get("prepid", ""), "--prepared-sha",
+                                                   w[0].get("prepared_sha256", ""), "--confirm-sha",
                                                    w[0].get("confirm_sha", "")], cfg))
     ok_r, d = final_is(cfg, ("G3", "g3"))
     cfg2 = make_install(nm + "_import")
     w.append(frozen_worker(nm, "prep_import", ["prepare-import", "--source", G3_TXT], cfg2))
-    w.append(frozen_worker(nm, "install_import", ["install", "--prepared", w[2].get("prepid", ""), "--confirm-sha",
+    w.append(frozen_worker(nm, "install_import", ["install", "--prepared", w[2].get("prepid", ""), "--prepared-sha",
+                                                  w[2].get("prepared_sha256", ""), "--confirm-sha",
                                                   w[2].get("confirm_sha", ""), "--accept-replacement", "--backup-txt"],
                            cfg2))
     ok_i, d = final_is(cfg2, ("G3", "g3"))
@@ -4247,7 +4271,7 @@ def group_V():
         cfg = make_install(nm)
         pr = prepare(nm, "p", cfg, "replace", G3_TXT)
         before = tree(cfg, True)
-        a = ["install", "--prepared", pr["prepid"], "--confirm-sha", SHA["G1"], "--accept-replacement"]
+        a = ["install"] + reviewed(pr["prepid"]) + ["--confirm-sha", SHA["G1"], "--accept-replacement"]
         s = [pr, run_op(nm, "with_flag", a + ["--backup-txt"], cfg, inject=seq(first, "clear", "clear", "clear")),
              run_op(nm, "without_flag", a, cfg, inject=seq(first, "clear", "clear", "clear"))]
         same = tree(cfg, True) == before
@@ -4613,7 +4637,7 @@ def group_Y():
         idle(g, 1)
         quiet = len(det.times) == n and untouched(cfg, act0) and g.view() == v1 and "install" not in g.commands()
         label = "Try Again" if action == "rebuild" else "Replace Groups"
-        g.app.panel_buttons["details"].invoke()
+        g.panel("details")
         diag = [h for h in g.app.history if h["step"] == "process-check"]
         g.panel("retry")
         v2 = g.view()
@@ -4881,7 +4905,7 @@ def group_Y2():
         g.panel("retry")
         v2 = g.view()
         v = (v1["screen"] == "stopped" and text in v1["text"] and one and kept and said == backup
-             and ("Nothing was changed" in v1["text"]) == (not backup) and v1["panel_labels"]["retry"] == "Replace Groups"
+             and ("Nothing was changed" in v1["text"]) == (not backup) and v1["panel_labels"].get("retry") == "Replace Groups"
              and v2["heading"] == "Animation groups updated" and backup_is(cfg, "G1")
              and ("already saved" in v2["text"]) == backup and g.commands().count("install") == 2)
         R.append(gui_case(nm, cfg, g, v, "refused by the worker: the attempt ends, is not repeated, and says whether a "
@@ -4997,11 +5021,552 @@ def group_Y2():
     return R
 
 
+def prep_file(cfg, prepid, name="prepared.json"):
+    return os.path.join(cfg, "sfm_character_tools_updater", "staging", prepid, name)
+
+
+def rewrite_record(cfg, prepid, change):
+    """Edit the staged preparation record in place, leaving every payload file as it is."""
+    p = prep_file(cfg, prepid)
+    guard(p)
+    rec = json.loads(open(p, "rb").read().decode("utf-8"))
+    before = sha_file(p)
+    change(rec)
+    with open(p, "wb") as f_:
+        f_.write(json.dumps(rec, sort_keys=True, indent=1).encode("utf-8"))
+    assert sha_file(p) != before, "the edit changed nothing"
+
+
+def group_Z():
+    """Astra Stage 2 corrections C1 and C2 in the worker and backend themselves."""
+    R = []
+    ensure_packages()
+
+    def quiet(cfg, act0):
+        return active_set(tree(cfg)) == act0 and backups(cfg) is None and not txdirs(cfg) and LOCK_REL not in tree(cfg)
+
+    # Z1 C1: only the reviewed preparation record, whole and unchanged
+    def dest(rec):
+        rec["destination"]["master_sha256"] = SHA["G2"]
+
+    def path(rec):
+        rec["source"]["path"] = G2_TXT
+    changes = (("consent", lambda rec: rec.update(consent_required=not rec["consent_required"])), ("destination", dest), ("source_path", path),
+               ("folders", lambda rec: rec["destination"].update(folders={"cfg": "0", "auth": "0"})),
+               ("same_meaning", lambda rec: rec.update(note="x")))
+    for wf in ("import", "official", "rebuild"):
+        nm = "Z1a_altered_record_" + wf
+        cfg = make_install(nm, master="G3" if wf == "rebuild" else "G1", gens=("g1",))
+        s, ok = [], []
+        for name, change in changes:
+            if name == "source_path" and wf != "import":
+                continue
+            pr = (official_prep(nm, name + "_p", cfg, pkgdir("G3_s5")) if wf == "official" else
+                  prepare(nm, name, cfg, "rebuild" if wf == "rebuild" else "replace", G3_TXT))
+            rewrite_record(cfg, pr["prepid"], change)
+            act0 = active_set(tree(cfg))
+            for step, confirm, accept in (("own", pr["confirm_sha"], True), ("no_consent", pr["confirm_sha"], False)):
+                st = install(nm, name + "_" + step, cfg, pr["prepid"], confirm, accept=accept)
+                ok.append(st["outcome"] == "REFUSED" and "not the reviewed preparation record" in
+                          st["details"].get("error", "") and st.get("replacement") == "not_started"
+                          and not st.get("user_backup") and quiet(cfg, act0))
+                s.append(st)
+        v = all(ok)
+        R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                               "prepared.json altered, payload files unchanged: %d of %d attempts refused before any "
+                               "backup, lock or transaction" % (sum(ok), len(ok))))
+    nm = "Z1b_identity_is_required"
+    cfg = make_install(nm)
+    pr = prepare(nm, "p", cfg, "replace", G3_TXT)
+    act0 = active_set(tree(cfg))
+    base = ["install", "--prepared", pr["prepid"], "--confirm-sha", pr["confirm_sha"], "--accept-replacement"]
+    s = [run_op(nm, "missing", base, cfg), run_op(nm, "wrong", base + ["--prepared-sha", "0" * 64], cfg),
+         run_op(nm, "upper", base + ["--prepared-sha", pr["prepared_sha256"].upper()], cfg)]
+    v = all(x["outcome"] == "REFUSED" for x in s) and quiet(cfg, act0)
+    s.append(run_op(nm, "right", base + ["--prepared-sha", pr["prepared_sha256"]], cfg))
+    v = v and s[-1]["outcome"] == "COMPLETE" and s[-1].get("replacement") == "complete" and backup_is(cfg, "G1")
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL", "a missing or wrong identity is refused; the right one "
+                                                               "installs" if v else "unexpected %s" % outcomes(s)))
+
+    # Z2 C1: a consent exception holds only for the TXT it was decided for
+    def customize(cfg):
+        wappend(os.path.join(cfg, "sfm_defaultanimationgroups.txt"), b"\n// custom\n")
+    for wf in ("identical_import", "recognized_official", "rebuild", "consented_import"):
+        nm = "Z2_%s_other_destination" % wf
+        cfg = make_install(nm, master="G1" if wf == "consented_import" else "G3", gens=("g1",))
+        s = []
+        if wf == "recognized_official":
+            pr0 = official_prep(nm, "seed", cfg, pkgdir("G3_s5"))
+            s += [pr0, install(nm, "seed", cfg, pr0["prepid"], pr0["confirm_sha"], accept=True)]
+            pr = official_prep(nm, "p", cfg, pkgdir("G1_s6"))
+        else:
+            pr = prepare(nm, "p", cfg, "rebuild" if wf == "rebuild" else "replace", G3_TXT)
+        customize(cfg)
+        b_sha = sha_file(os.path.join(cfg, "sfm_defaultanimationgroups.txt"))
+        before, b0 = tree(cfg, True), backups(cfg)
+        s += [pr] + [install(nm, n, cfg, pr["prepid"], c, accept=a) for n, c, a in (
+            ("new_hash", b_sha, False), ("new_hash_with_consent", b_sha, True), ("old_hash", pr["confirm_sha"], True))]
+        t = s[-3:]
+        v = (pr["consent_required"] is (wf == "consented_import") and all(x["outcome"] == "REFUSED" for x in t)
+             and all("not the one this preparation was made for" in x["details"]["reason"] for x in t[:2])
+             and tree(cfg, True) == before and backups(cfg) == b0 and not any(x.get("txid") for x in t))
+        R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                               "the installed TXT changed after preparation; its new hash is refused with and without "
+                               "consent, before any backup or transaction" if v else "unexpected %s %s" % (
+                                   outcomes(s), [x.get("details") for x in t])))
+    nm = "Z2_control_consent_exceptions"
+    cfg = make_install(nm, master="G3", gens=("g1",))
+    pr = prepare(nm, "identical", cfg, "replace", G3_TXT)
+    s = [pr, install(nm, "identical", cfg, pr["prepid"], pr["confirm_sha"])]
+    pr = official_prep(nm, "seed", cfg, pkgdir("G3_s5"))
+    s += [pr, install(nm, "seed", cfg, pr["prepid"], pr["confirm_sha"])]
+    pr = official_prep(nm, "recognized", cfg, pkgdir("G1_s6"))
+    s += [pr, install(nm, "recognized", cfg, pr["prepid"], pr["confirm_sha"])]
+    v = (not any(x["consent_required"] for x in s[::2]) and [x["outcome"] for x in s[1::2]] == ["COMPLETE", "NOOP",
+                                                                                              "COMPLETE"]
+         and final_is(cfg, ("G1", "g1"))[0] and backup_is(cfg, "G3") and s[5]["user_backup"]["reused"] is True)
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "identical import and recognized official data still need no separate consent; each TXT that "
+                           "moves is backed up" if v else "unexpected %s" % outcomes(s)))
+
+    # Z3 C2: the result keeps what was established, whatever ends the operation
+    for nm, inject, outcome, state, replaced, recovery in (
+            ("Z3a_exception_after_backup", {"raise_at": "backup_saved"}, "ERROR", "not_started", False, False),
+            ("Z3b_memory_error_after_backup", {"raise_at": "backup_saved:MemoryError"}, "ERROR", "not_started", False,
+             False),
+            ("Z3c_journal_refused_after_intent", {"journal_create_error": "5"}, "REFUSED", "not_started", False, True),
+            ("Z3d_exception_before_moves", {"raise_at": "protected"}, "ERROR", "not_started", False, True),
+            ("Z3e_exception_with_txt_out", {"raise_at": "act_done_forward_2"}, "ERROR", "uncertain", None, True),
+            ("Z3f_exception_with_new_txt_in", {"raise_at": "act_moved_forward_3"}, "ERROR", "uncertain", None, True),
+            ("Z3g_rolled_back", {"rename_fail": "5"}, "ROLLED_BACK", "restored", False, False),
+            ("Z3h_rollback_incomplete", {"rename_fail": "5,6"}, "CONFLICT", "uncertain", None, True),
+            ("Z3i_final_verification_failed", {"verify_final": "injected"}, "CONFLICT", "uncertain", None, True),
+            ("Z3j_correspondence_check_raises", {"correspondence_raises": "injected"}, "UNVERIFIED", "uncertain", True,
+             False)):
+        cfg = make_install(nm)
+        act0 = active_set(tree(cfg))
+        s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, inject=inject), status(nm, "status", cfg)]
+        same = active_set(tree(cfg)) == act0
+        b = s[0].get("user_backup") or {}
+        s.append(recover(nm, "recover", cfg))
+        end = final_is(cfg, ("G3", "g3"))[0] or final_is(cfg, ("G1", "g1"))[0]
+        moved = state == "uncertain"
+        v = (s[0]["outcome"] == outcome and s[0].get("replacement") == state and backup_is(cfg, "G1")
+             and b.get("sha256") == SHA["G1"] and b.get("previous_txt_replaced", "absent") is replaced
+             and s[1]["recovery_needed"] is recovery and same == (not moved) and end
+             and s[2]["outcome"] in ("OK", "NOTHING_TO_RECOVER")
+             and ("No files were overwritten" not in s[0]["message"] and "Nothing was" not in s[0]["message"] or not moved)
+             and (outcome in ("REFUSED", "UNVERIFIED") or not moved or "may already have changed" in s[0]["message"]))
+        R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                               "%s, replacement %s, backup reported; recovery %sneeded, and Recover leaves a complete "
+                               "state" % (outcome, state, "" if recovery else "not ") if v else "unexpected %s %s %s" % (
+                                   outcomes(s), s[0].get("replacement"), b)))
+    nm = "Z3k_rebuild_exception_during_moves"
+    cfg = make_install(nm, master="G3", gens=("g1",))
+    s = [activate(nm, "act", cfg, "rebuild", SHA["G3"], inject={"raise_at": "act_moved_forward_2"}),
+         recover(nm, "recover", cfg)]
+    v = (s[0]["outcome"] == "ERROR" and s[0].get("replacement") == "uncertain" and not s[0].get("user_backup")
+         and s[1]["outcome"] == "OK" and final_is(cfg, ("G3", "g3"))[0])
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL", "a rebuild has no backup to report; recovered" if v else
+                           "unexpected %s" % outcomes(s)))
+    return R
+
+
+def finish_unread(g, press=None):
+    """Let the installation worker finish while the window reads nothing; returns its WorkerRun."""
+    if press:
+        g.app.panel_buttons[press].invoke()
+    g.pump(lambda: g.app.phase == "install", 60)
+    run = g.app.run
+    assert run is not None and run.done.wait(180)
+    return run
+
+
+def group_Z2():
+    """Astra Stage 2 corrections C1 and C2 in the real window."""
+    R = []
+    (gapp, CLEAR, EDITOR, LAUNCHER, BOTH, UNKNOWN, PARTIAL, REAL_POLL, master_of, begin, idle,
+     untouched) = wait_tools()
+    gapp.POLL_SECONDS = 0.02
+    SAVED = "animation-group TXT was saved in the Backups folder."
+
+    # Z4 C1: the record altered while the window waits
+    nm = "Z4_record_altered_while_waiting"
+    det = Detector(EDITOR)
+    cfg, g = begin(nm, "import", det)
+    rewrite_record(cfg, g.app.prepared["prepid"], lambda rec: rec.update(consent_required=False))
+    act0 = active_set(tree(cfg))
+    det.answers = [CLEAR]
+    g.pump(lambda: g.app.screen == "result", 60)
+    v1 = g.view()
+    v = v1["heading"] == "Your data changed" and untouched(cfg, act0) and "install" not in g.commands()
+    R.append(gui_case(nm, cfg, g, v, "the window itself refuses; no worker, backup or transaction", [v1]))
+
+    # Z5 C2: what the user is told for each way of ending, and which actions are offered
+    MAY = "may already have changed"
+    for nm, action, inject, screen, says, never in (
+            ("Z5a_exception_after_backup", "import", {"raise_at": "backup_saved"}, "result",
+             ["before it replaced anything", "current " + SAVED, "Your current TXT was not replaced.",
+              "No unfinished update was found."], [MAY]),
+            ("Z5b_memory_error_after_backup", "import", {"raise_at": "backup_saved:MemoryError"}, "result",
+             ["needed more memory", "before it replaced anything", "current " + SAVED], [MAY]),
+            ("Z5c_journal_refused_after_intent", "import", {"journal_create_error": "5"}, "recovery",
+             ["Nothing was installed.", "current " + SAVED, "Recovery starts only when you choose it."], [MAY]),
+            ("Z5d_new_txt_in_place", "import", {"raise_at": "act_moved_forward_3"}, "recovery",
+             [MAY, "previous " + SAVED], ["not replaced", "Nothing was", "No files were"]),
+            ("Z5e_rollback_incomplete", "import", {"rename_fail": "5,6"}, "recovery", [MAY, "previous " + SAVED],
+             ["not replaced", "Nothing was", "No files were"]),
+            ("Z5f_final_verification_failed", "import", {"verify_final": "x"}, "recovery", [MAY, "previous " + SAVED],
+             ["not replaced", "Nothing was", "No files were"]),
+            ("Z5g_rolled_back", "import", {"rename_fail": "5"}, "result",
+             ["Your previous files were restored.", "previous " + SAVED, "No unfinished update was found."], [MAY]),
+            ("Z5h_unverified", "import", {"correspondence_raises": "x"}, "result", ["couldn't be verified", "previous " +
+                                                                                   SAVED], ["not replaced", "Nothing was"]),
+            ("Z5i_rebuild_during_moves", "rebuild", {"raise_at": "act_moved_forward_2"}, "recovery",
+             ["Character Tools data may already have changed. Your animation-group TXT was not replaced."],
+             ["Backups folder", "backup"])):
+        cfg, g = begin(nm, action, Detector(CLEAR), inject=inject)
+        v1 = g.view()
+        idle(g, 0.6)
+        n = g.commands()
+        g.app.worker_argv = test_worker_argv()
+        views = [v1]
+        ok = g.view() == v1 and n.count("install") == 1 and "recover" not in n and n[-1] == "status"
+        if screen == "recovery":
+            ok = ok and v1["panel_buttons"] == ["recover"] and actions_off(v1)
+            g.panel("recover")
+            views.append(g.view())
+            ok = ok and views[1]["heading"] == "Recovered"
+        else:
+            ok = ok and actions_on(v1) and v1["panel_buttons"] == []
+        rec = [h["result"] for h in g.app.history if h["step"] == "install"][0]
+        kept = action == "rebuild" or (gapp.evidence(rec)["user_backup"]["status"] == "available" and backup_is(cfg, "G1"))
+        v = (ok and kept and v1["screen"] == screen and v1["kind"] != "success" and all(x in v1["text"] for x in says)
+             and not any(x in v1["text"] for x in never)
+             and (final_is(cfg, ("G3", "g3"))[0] or final_is(cfg, ("G1", "g1"))[0]))
+        R.append(gui_case(nm, cfg, g, v, "status read before the page is shown; state, backup and actions agree with the "
+                                         "files; nothing repeated on its own", views))
+
+    nm = "Z5j_longest_pages_fit"
+    cfg, g = begin(nm, "import", Detector(EDITOR))
+    base = {"folder": os.path.join(r"C:\Program Files (x86)\Steam\steamapps\common\SourceFilmmaker\game\usermod\cfg",
+                                   BACKUP_REL), "name": "sfm_defaultanimationgroups_backup_20261227-235959_999.txt",
+            "reused": False, "status": "changed", "previous_txt_replaced": None}
+    facts = {"outcome": "ERROR", "replacement": "uncertain", "kind": "replace", "user_backup": base}
+    heading, text = g.app._describe(facts, "install")
+    fits = []
+    g.app._after_status({"outcome": "STATUS", "recovery_needed": True}, note=heading + ". " + text +
+                        g.app._backup_note(facts).replace("\n\n", " "))
+    g.root.deiconify()
+    g.root.update()
+    for _ in range(2):
+        fits.append((g.root.winfo_reqheight() <= 620, g.root.winfo_reqwidth() <= 760,
+                     all(b.winfo_ismapped() for b in g.app.panel_buttons.values()), g.root.winfo_reqheight()))
+        v1 = g.view()
+        g.app.show_result("error", heading, text + "\n\nNo unfinished update was found. " + gapp.STATUS_MATCH +
+                          g.app._backup_note(facts))
+        g.root.update()
+    g.root.withdraw()
+    v = all(a and b and c for a, b, c, h in fits)
+    R.append(gui_case(nm, cfg, g, v, "the longest failure pages and their buttons fit the smallest window", [v1],
+                      {"fits": fits}))
+
+    # Z6 C2: the backup is checked again when it is reported
+    for nm, inject, how, words, state in (
+            ("Z6a_backup_deleted_before_success", None, wremove, "is no longer in the Backups folder", "missing"),
+            ("Z6b_backup_altered_before_success", None, lambda p: wappend(p, b"x"), "was changed after it was saved",
+             "changed"),
+            ("Z6c_backup_deleted_before_failure", {"raise_at": "act_moved_forward_3"}, wremove,
+             "is no longer in the Backups folder", "missing"),
+            ("Z6d_backup_altered_before_failure", {"rename_fail": "5"}, lambda p: wappend(p, b"x"),
+             "was changed after it was saved", "changed")):
+        cfg, g = begin(nm, "import", Detector(CLEAR), settle=False, inject=inject)
+        finish_unread(g, "replace")
+        d = os.path.join(cfg, BACKUP_REL)
+        how(os.path.join(d, os.listdir(d)[0]))
+        g.settle()
+        v1 = g.view()
+        rec = [h["result"] for h in g.app.history if h["step"] == "install"][0]
+        v = (words in v1["text"] and "was saved in" not in v1["text"] and "open_backup" not in v1["panel_buttons"]
+             and rec["user_backup"]["status"] == state and v1["screen"] == ("recovery" if "6c" in nm else "result"))
+        R.append(gui_case(nm, cfg, g, v, "reported as %s, never as saved" % state, [v1]))
+    nm = "Z6e_no_result_claims_nothing"
+    marker = os.path.join(WORK, "markers", nm)
+    os.makedirs(os.path.dirname(marker), exist_ok=True)
+    cfg, g = begin(nm, "import", Detector(CLEAR), settle=False, hold="act_moved_forward_3", marker=marker)
+    g.app.panel_buttons["replace"].invoke()
+    g.pump(lambda: os.path.exists(marker), 120)
+    subprocess.run(["taskkill", "/F", "/PID", str(g.app.run.pid)], capture_output=True)
+    g.settle()
+    v1 = g.view()
+    v = (v1["screen"] == "recovery" and "It isn't known whether files were changed." in v1["text"]
+         and "This wasn't confirmed." in v1["text"] and "not replaced" not in v1["text"] and "was saved in" not in
+         v1["text"].replace("was saved first", ""))
+    R.append(gui_case(nm, cfg, g, v, "a worker that ended without a result: uncertainty about the files and the backup",
+                      [v1]))
+    nm = "Z6f_backup_check_is_bounded"
+    clock = Clock()
+    real, asked = gapp.backup_status, []
+
+    def slow(backup, stopped):
+        asked.append(1)
+        while not stopped():
+            time.sleep(0.01)
+        return "available"
+    gapp.backup_status = slow
+    try:
+        rows = []
+        for how in ("time", "close"):
+            del asked[:]
+            cfg, g = begin(nm, "import", Detector(CLEAR), clock=clock, settle=False, tag=how)
+            g.app.panel_buttons["replace"].invoke()
+            g.pump(lambda: bool(asked), 120)
+            idle(g, 0.3)
+            pending = g.app.screen
+            if how == "time":
+                clock.t += 10
+            else:
+                g.app.on_close()
+            g.settle()
+            rows.append((pending, g.app.closed, g.view()))
+            if how == "time":
+                g.close()
+    finally:
+        gapp.backup_status = real
+    v = all(p == "busy" and not c and w["heading"] == "Animation groups updated" and "couldn't be checked" in w["text"]
+            and w["panel_buttons"] == [] for p, c, w in rows)
+    R.append(gui_case(nm, cfg, g, v, "a backup that cannot be read in time, or Close meanwhile: the result is shown, and the "
+                                     "backup is called unchecked", [r[2] for r in rows]))
+
+    gapp.POLL_SECONDS = REAL_POLL
+    return R
+
+
+def stale(g, run):
+    """Call the callback of a run whose result has been used: it must do nothing at all."""
+    before = (g.app.run, len(g.app.history), g.app.screen)
+    try:
+        g.app._poll(run)
+    except Exception:
+        return False
+    return (g.app.run, len(g.app.history), g.app.screen) == before
+
+
+def group_Z4():
+    """Astra Stage 2 correction C3: who owns a finished worker's result."""
+    R = []
+    (gapp, CLEAR, EDITOR, LAUNCHER, BOTH, UNKNOWN, PARTIAL, REAL_POLL, master_of, begin, idle,
+     untouched) = wait_tools()
+    gapp.POLL_SECONDS = 0.02
+    os.makedirs(os.path.join(WORK, "markers"), exist_ok=True)
+    # Z7 C3: Close when the worker has finished but its result has not been read
+    for nm, inject, heading, screen, end in (
+            ("Z7a_close_unread_success", None, "Animation groups updated", "result", ("G3", "g3")),
+            ("Z7b_close_unread_refusal", {"process": RUNNING}, "The update was stopped", "stopped", ("G1", "g1")),
+            ("Z7c_close_unread_interrupted", {"raise_at": "act_moved_forward_3"}, "Recovery needed", "recovery", None)):
+        cfg, g = begin(nm, "import", Detector(CLEAR), settle=False)
+        if inject:
+            g.app.worker_argv = test_worker_argv(inject=inject)
+        run = finish_unread(g, "replace")
+        g.app.on_close()
+        harmless = stale(g, run)  # the callback that was already due
+        g.settle()
+        v1, n, open_ = g.view(), g.commands(), not g.app.closed
+        idle(g, 0.4)
+        still = g.commands() == n and g.view() == v1
+        inst = [h["result"]["worker"]["pid"] for h in g.app.history if h["step"] == "install"]
+        g.app.on_close()
+        g.pump(lambda: g.app.closed, 60)
+        n2 = g.commands()
+        want = ["status", "prepare-import", "install"] + (["status"] if inject and "raise_at" in inject else [])
+        v = (harmless and open_ and still and v1["heading"] == heading and v1["screen"] == screen and n == want and inst == [run.pid]
+             and g.app.closed and g.close_texts == [] and n2[len(n):] == (["discard-prepared"] if screen == "stopped" else
+                                                                          [])
+             and (end is None or final_is(cfg, end)[0]))
+        R.append(gui_case(nm, cfg, g, v, "Close shows that result, used once and by its own operation; the next Close "
+                                         "closes%s" % (", after removing the prepared data" if screen == "stopped" else ""),
+                          [v1], {"after": n2}))
+    for nm, read in (("Z7d_finished_during_question", False), ("Z7e_read_during_question", True)):
+        marker = os.path.join(WORK, "markers", nm)
+        cfg, g = begin(nm, "import", Detector(CLEAR), settle=False, inject=None)
+        g.app.panel_buttons["replace"].invoke()
+        g.pump(lambda: g.app.phase == "install", 60)
+        run = g.app.run
+
+        def answer(text, g=g, run=run, read=read):
+            g.close_texts.append(text)
+            assert run.done.wait(180)
+            if read:
+                g.pump(lambda: g.app.run is not run and g.app.screen == "result", 60)
+            return True
+        g.app.confirm_close = answer
+        g.app.on_close()
+        g.settle()
+        v1 = g.view()
+        v = (len(g.close_texts) == 1 and not g.app.closed and v1["heading"] == "Animation groups updated"
+             and g.commands() == ["status", "prepare-import", "install"] and final_is(cfg, ("G3", "g3"))[0])
+        R.append(gui_case(nm, cfg, g, v, "finished%s while 'Close anyway?' was open: its result is shown, not discarded" % (
+            " and read" if read else ""), [v1]))
+    nm = "Z7f_close_unread_preparation"
+    src = os.path.join(WORK, "ext", nm, "chosen.txt")
+    wcopy(G3_TXT, src)
+    cfg = make_install(nm)
+    act0 = active_set(tree(cfg))
+    g = Gui(cfg, pick=src)
+    g.app.buttons["import"].invoke()
+    run = g.app.run
+    run.done.wait(180)
+    g.app.on_close()
+    harmless = stale(g, run)
+    g.pump(lambda: g.app.closed, 60)
+    v = (harmless and g.app.closed and staging_entries(cfg) == [] and untouched(cfg, act0)
+         and g.commands() == ["status", "prepare-import", "discard-prepared"])
+    R.append(gui_case(nm, cfg, g, v, "an unread preparation is removed before closing; its confirmation is never shown", []))
+    nm = "Z7g_no_second_worker_over_an_owner"
+    cfg, g = begin(nm, "import", Detector(CLEAR), settle=False)
+    run = finish_unread(g, "replace")
+    g.app._discard(lambda left: None)
+    g.app.on_rebuild()
+    same = g.app.run is run
+    g.settle()
+    v1 = g.view()
+    v = same and v1["heading"] == "Animation groups updated" and g.commands() == ["status", "prepare-import", "install"]
+    R.append(gui_case(nm, cfg, g, v, "no operation can start over a result that has not been used", [v1]))
+    gapp.POLL_SECONDS = REAL_POLL
+    return R
+
+
+def group_Z3():
+    """Astra Stage 2 correction C4: the final file check never blocks the window."""
+    R = []
+    (gapp, CLEAR, EDITOR, LAUNCHER, BOTH, UNKNOWN, PARTIAL, REAL_POLL, master_of, begin, idle,
+     untouched) = wait_tools()
+    gapp.POLL_SECONDS = 0.02
+
+    def largest_gap(g, cond, timeout=60):
+        """Run the window until `cond`, timing how long any single turn kept it busy."""
+        worst, t0 = 0, time.time()
+        while not cond() and time.time() - t0 < timeout:
+            t = time.monotonic()
+            g.tk.update()
+            worst = max(worst, time.monotonic() - t)
+            time.sleep(0.01)
+        return worst
+
+    nm = "Z8a_oversized_source"
+    det = Detector(EDITOR)
+    cfg, g = begin(nm, "import", det)
+    act0 = active_set(tree(cfg))
+    guard(g.src)
+    with open(g.src, "r+b") as f_:
+        f_.truncate(2 * 1024 ** 3)
+    det.answers = [CLEAR]
+    t0 = time.time()
+    worst = largest_gap(g, lambda: g.app.screen == "result")
+    took = time.time() - t0
+    v1 = g.view()
+    wremove(g.src)
+    v = (v1["heading"] == "The file you chose changed" and worst < 0.5 and untouched(cfg, act0)
+         and "install" not in g.commands())
+    R.append(gui_case(nm, cfg, g, v, "2 GB source: refused by its size without reading it; longest turn of the window "
+                                     "%.2f s" % worst, [v1], {"worst": worst, "seconds": took}))
+
+    # A reader that takes as long as the case wants, on the source file only.
+    real = gapp.digest
+    state = {}
+
+    def slow(path, limit, size=None, stopped=lambda: False):
+        if os.path.basename(path) != "chosen.txt":
+            return real(path, limit, size, stopped)
+        state["asked"] = state.get("asked", 0) + 1
+        while not state.get("go"):
+            if stopped():
+                state["stopped"] = True
+                if not state.get("ignore_stop"):
+                    return None
+            time.sleep(0.01)
+        value = real(path, limit, size)
+        state["answered"] = True
+        return value
+    gapp.digest = slow
+    try:
+        for nm, first in (("Z8b_slow_source_after_wait", [EDITOR, CLEAR]), ("Z8c_slow_source_at_once", [CLEAR])):
+            for how in ("cancel", "close", "expiry", "released"):
+                state.clear()
+                state["ignore_stop"] = how != "released"  # the worst case: a read that cannot be interrupted
+                clock = Clock()
+                case = "%s_%s" % (nm, how)
+                cfg, g = begin(case, "import", Detector(*first), clock=clock, settle=False)
+                act0 = active_set(tree(cfg))
+                g.app.panel_buttons["replace"].invoke()
+                g.pump(lambda: state.get("asked"), 60)
+                worst = largest_gap(g, lambda: False, 0.5)
+                clock.t += 1
+                g.pump(lambda: g.view()["heading"] == "Checking the files for this update", 10)
+                v1 = g.view()
+                live = worst < 0.25 and v1["screen"] == "wait" and v1["panel_buttons"] == ["cancel"]
+                quiet = untouched(cfg, act0) and "install" not in g.commands()
+                old = g.app.request
+                if how == "released":
+                    state["go"] = True
+                    g.pump(lambda: g.app.screen == "result", 60)
+                    v2 = g.view()
+                    v = (live and quiet and v2["heading"] == "Animation groups updated" and backup_is(cfg, "G1")
+                         and g.commands().count("install") == 1 and state["asked"] == 1)
+                    why = "a slow but unchanged file: the same request continues, once"
+                else:
+                    if how == "cancel":
+                        g.panel("cancel")
+                    elif how == "close":
+                        g.app.on_close()
+                        g.pump(lambda: g.app.closed, 60)
+                    else:
+                        clock.t += 300 if nm.startswith("Z8b") else 30
+                        g.pump(lambda: g.app.screen == "stopped", 30)
+                    v2 = {} if g.app.closed else g.view()
+                    gone = g.app.request is None and g.app.timer is None
+                    state["go"] = True  # the late answer: the file is unchanged, so it would have allowed the update
+                    t0 = time.time()
+                    while time.time() - t0 < 5 and not state.get("answered"):
+                        time.sleep(0.01)
+                    old.check.done.wait(5)
+                    g.app._poll_check(old, None, float("inf"))  # its callback, had it still been due
+                    if not g.app.closed:
+                        g.settle()
+                        idle(g, 0.5)
+                        gone = gone and g.view() == v2
+                    want = {"cancel": "Nothing was changed", "close": None,
+                            "expiry": "The update stopped waiting" if nm.startswith("Z8b") else "Couldn't check the files"}
+                    v = (live and quiet and gone and state.get("answered") and v2.get("heading") == want[how]
+                         and untouched(cfg, act0) and "install" not in g.commands() and g.app.closed == (how == "close")
+                         and (how == "expiry" or staging_entries(cfg) == []))
+                    why = "while the file is being read, %s works; the late answer is ignored; nothing dispatched, backed " \
+                          "up or written" % how
+                R.append(gui_case(case, cfg, g, v, why, [v1, v2], {"worst": worst}))
+    finally:
+        gapp.digest = real
+    nm = "Z8d_check_that_fails_refuses"
+    keep = gapp.evidence_changed
+
+    def broken(cfg, p, stopped):
+        raise RuntimeError("injected")
+    gapp.evidence_changed = broken
+    try:
+        cfg, g = begin(nm, "rebuild", Detector(CLEAR))
+        v1 = g.view()
+    finally:
+        gapp.evidence_changed = keep
+    v = v1["heading"] == "Your data changed" and "install" not in g.commands() and backups(cfg) is None
+    R.append(gui_case(nm, cfg, g, v, "a check that cannot give an answer never allows the update", [v1]))
+    gapp.POLL_SECONDS = REAL_POLL
+    return R
+
+
 GROUPS = {"A": group_A, "B": group_B, "C": group_C, "D": group_D, "E": group_E, "F": group_F, "G": group_G,
           "H": group_H, "I": group_I, "J": group_J, "K": group_K, "N": group_N, "X": group_X, "W": group_W,
           "M": group_M, "O": group_O, "W3": group_W3, "Q": group_Q, "W4": group_W4, "U": group_U, "P": group_P,
           "V": group_V, "Y": group_Y,
-          "Y2": group_Y2}
+          "Y2": group_Y2, "Z": group_Z, "Z2": group_Z2, "Z3": group_Z3, "Z4": group_Z4}
 
 
 def main():

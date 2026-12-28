@@ -13,7 +13,8 @@
   python -m sfm_character_tools_updater.worker runtime-check    --installation CFG --result OUT
   python -m sfm_character_tools_updater.worker discard-prepared --installation CFG --result OUT --prepared ID
   python -m sfm_character_tools_updater.worker install          --installation CFG --result OUT
-                                                                --prepared ID --confirm-sha SHA
+                                                                --prepared ID --prepared-sha SHA
+                                                                --confirm-sha SHA
                                                                 [--accept-replacement] [--backup-txt]
   python -m sfm_character_tools_updater.worker recover          --installation CFG --result OUT
                                                                 [--policy resume|rollback]
@@ -21,8 +22,9 @@
 prepare-* commands map to the three primary actions (Rebuild My Data, Use Another TXT, Get
 Official Data). They write only updater-private staging and may run while SFM is open. `install`
 installs one prepared candidate through the one protected backend; it refuses while SFM is
-running or its state is unknown. `--confirm-sha` is the destination TXT identity shown by the
-preparation (consent is bound to it); `--accept-replacement` is required when the preparation
+running or its state is unknown. `--prepared-sha` is the preparation's `prepared_sha256`, the
+identity of its record: an altered record is refused. `--confirm-sha` is the destination TXT identity
+shown by the preparation (consent is bound to it, and no other identity is accepted); `--accept-replacement` is required when the preparation
 reports `consent_required`.
 
 check-official and download-official are the only commands that use the network, each run on an
@@ -65,6 +67,7 @@ def build_parser(commands=COMMANDS):
     p.add_argument("--installation", required=True)
     p.add_argument("--result", required=True)
     p.add_argument("--prepared")
+    p.add_argument("--prepared-sha")
     p.add_argument("--confirm-sha")
     p.add_argument("--policy", default="resume", choices=("resume", "rollback"))
     p.add_argument("--source")
@@ -105,9 +108,9 @@ def dispatch(args, extra=None):
             raise Stop("REFUSED", "NOTHING", reason="download-official requires --release-tag and --descriptor-sha")
         return discovery.download_official(layout, args.release_tag, args.descriptor_sha, args.allow_older)
     if args.command == "install":
-        if not args.prepared or not args.confirm_sha:
-            raise Stop("REFUSED", "NOTHING", reason="install requires --prepared and --confirm-sha")
-        res = backend.install(layout, args.prepared, args.confirm_sha, args.accept_replacement)
+        if not args.prepared or not args.prepared_sha or not args.confirm_sha:
+            raise Stop("REFUSED", "NOTHING", reason="install requires --prepared, --prepared-sha and --confirm-sha")
+        res = backend.install(layout, args.prepared, args.prepared_sha, args.confirm_sha, args.accept_replacement)
         if res.get("outcome") in ("COMPLETE", "NOOP"):
             res["staging_cleanup"] = staging.cleanup(layout, consumed=(args.prepared,))
         return res
