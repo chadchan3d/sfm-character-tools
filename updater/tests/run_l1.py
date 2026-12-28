@@ -91,6 +91,18 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def rbytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def txt_id(cfg):
+    """What a recovery must be bound to while the TXT is there; None without a TXT."""
+    from sfm_character_tools_updater import w32
+    p = os.path.join(cfg, "sfm_defaultanimationgroups.txt")
+    return {"sha256": sha(rbytes(p)), "file_id": w32.path_identity(p)["file_id"]} if os.path.isfile(p) else None
+
+
 def sha_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -5327,6 +5339,7 @@ def group_Z2():
                                          "files; nothing repeated on its own", views))
 
     # Candidate 2: the page after Recover says what became of the interrupted update, from the worker's record of it
+    from sfm_character_tools_updater.gui import admission
     def recover_page(nm, inject, alter=None, worker=None, during=None):
         cfg, g = begin(nm, "import", Detector(CLEAR), inject=inject)
         d = os.path.join(cfg, BACKUP_REL)
@@ -5347,13 +5360,58 @@ def group_Z2():
              "Update completed", "couldn't be confirmed in the Backups folder"),
             ("Z5m_restored_backup_deleted", {"rename_fail": "5,6"}, lambda c, p: wremove(p), "G1",
              "Previous installation restored", "The update was not completed."),
-            ("Z5n_conflict_txt_edited", {"raise_at": "act_moved_forward_5"}, lambda c, p: wappend(master_of(c), b"x"),
+            # The TXT is edited after Recover has read everything again, so that the worker meets the edit
+            ("Z5p_conflict_txt_edited_at_dispatch", {"raise_at": "act_moved_forward_5"}, "late",
              None, "An update was interrupted", "Recovery was not completed.")):
+        if alter == "late":
+            real_look, seen = admission.look, []
+
+            def alter(c, p):
+                def look(cfg):
+                    found = real_look(cfg)
+                    if not seen:
+                        seen.append(wappend(master_of(c), b"x"))
+                    return found
+                admission.look = look
+            try:
+                cfg, g, v1 = recover_page(nm, inject, alter)
+            finally:
+                admission.look = real_look
+            v = (v1["heading"] == heading and says in v1["text"] and "verified backup" not in v1["text"]
+                 and "completed the" not in v1["text"] and v1["kind"] == "recovery" and len(seen) == 1
+                 and g.commands().count("recover") == 1 and rbytes(master_of(cfg)) == rbytes(G3_TXT) + b"x")
+            R.append(gui_case(nm, cfg, g, v, "the worker itself refuses, and keeps the edit", [v1]))
+            continue
         cfg, g, v1 = recover_page(nm, inject, alter)
         v = (v1["heading"] == heading and says in v1["text"] and "verified backup" not in v1["text"]
              and (end is None or final_is(cfg, (end, end.lower()))[0])
              and (end is not None or ("completed the" not in v1["text"] and v1["kind"] == "recovery")))
         R.append(gui_case(nm, cfg, g, v, "%s; no backup is claimed that wasn't verified now" % heading, [v1]))
+    # Candidate 5: the TXT is edited while Recover is offered. No worker starts for what was shown before.
+    nm = "Z5n_conflict_txt_edited"
+    cfg, g = begin(nm, "import", Detector(CLEAR), inject={"raise_at": "act_moved_forward_5"})
+    g.app.worker_argv = test_worker_argv()
+    v0, b0 = g.view(), g.app.binding
+    ok = [v0["panel_buttons"] == ["recover"], "recover" not in g.commands(), (b0 or {}).get("txt") == {
+        "sha256": SHA["G3"], "file_id": txt_id(cfg)["file_id"]}]
+    wappend(master_of(cfg), b"x")
+    edited, before = rbytes(master_of(cfg)), tree(cfg, True)
+    g.panel("recover")
+    v1 = g.view()
+    idle(g, 0.5)
+    ok += ["recover" not in g.commands(), tree(cfg, True) == before, rbytes(master_of(cfg)) == edited,
+           edited == rbytes(G3_TXT) + b"x", v1["screen"] == "recovery", v1["panel_buttons"] == ["recover"], actions_off(v1),
+           "changed after it was checked. Recovery did not start." in v1["text"], g.view() == v1,
+           g.app.binding is not None and g.app.binding["txt"]["sha256"] != b0["txt"]["sha256"]
+           and dict(g.app.binding, txt=0) == dict(b0, txt=0)]
+    # A new explicit Recover, now for the edited TXT: the worker decides, and refuses.
+    g.panel("recover")
+    v2 = g.view()
+    ok += [g.commands().count("recover") == 1, "Recovery was not completed." in v2["text"], v2["kind"] == "recovery",
+           rbytes(master_of(cfg)) == edited]
+    R.append(gui_case(nm, cfg, g, all(ok), "no recovery worker, no change, records untouched, the edit is kept; only a new "
+                                           "explicit Recover reaches the worker, which refuses", [v0, v1, v2], {"checks": ok}))
+
     nm = "Z5o_recovery_worker_lost_after_completion"
     marker = os.path.join(WORK, "markers", nm)
     os.makedirs(os.path.dirname(marker), exist_ok=True)
@@ -5752,7 +5810,7 @@ def recovery_access(part):
     Steam is never asked here: the detected folders are given to the window. `part` is one of five independent parts.
     Parts 4 and 5 are Candidate 4's: a recovery offered while the TXT is there (C1), and the 30 second limit (C2)."""
     from sfm_character_tools_updater import journal as jr
-    from sfm_character_tools_updater import supervisor
+    from sfm_character_tools_updater import supervisor, w32
     from sfm_character_tools_updater.gui import admission, app as gapp
     R, targets = [], []
     real_run = supervisor.WorkerRun
@@ -5947,7 +6005,7 @@ def recovery_access(part):
                 a = interrupted(nm, stop)
                 g = Gui(a, installations=[], requested=sfm(a))
                 v0 = g.view()
-                ok = [os.path.exists(master_of(a)) != away, g.app.binding is not None and (g.app.binding.get("txt") != "present") == away, actions_off(v0),
+                ok = [os.path.exists(master_of(a)) != away, g.app.binding is not None and (g.app.binding.get("txt") is None) == away and (away or g.app.binding["txt"] == txt_id(a)), actions_off(v0),
                       v0["panel_buttons"] == ["recover"]]
                 g.panel("recover")
                 v1 = g.view()
@@ -6147,7 +6205,7 @@ def recovery_access(part):
             def ordinary(g, cfg):
                 v, b = g.view(), g.app.binding
                 return (v["screen"] == "recovery" and actions_off(v) and v["panel_buttons"] == ["recover"]
-                        and g.app.cfg == cfg and b is not None and b.get("txt") == "present")
+                        and g.app.cfg == cfg and b is not None and b.get("txt") == txt_id(cfg))
 
             def replaced_by_copy(a, stop_at, c=None):
                 """A is moved away; at its path is now a copy of another interrupted installation."""
@@ -6196,8 +6254,35 @@ def recovery_access(part):
             def whole_copy(a):
                 move(sfm(a), sfm(a) + "_moved")
                 copy(sfm(a) + "_moved", sfm(a))
-            from sfm_character_tools_updater import w32
+
+            def hold(path, access, share):
+                held.append(w32.create_file(path, access, share, w32.OPEN_EXISTING)[0])
+                assert held[-1] is not None
+
+            def same_size_and_time(a):
+                m = master_of(a)
+                guard(m)
+                z, data = os.stat(m), rbytes(m)
+                with open(m, "r+b") as f:
+                    f.seek(len(data) // 2)
+                    f.write(b"Z" if data[len(data) // 2:][:1] != b"Z" else b"Y")
+                os.utime(m, ns=(z.st_atime_ns, z.st_mtime_ns))
+                assert (os.stat(m).st_size, os.stat(m).st_mtime_ns, os.stat(m).st_ino) == (z.st_size, z.st_mtime_ns, z.st_ino)
+
+            def same_content_other_file(a):
+                m, old = master_of(a), sha_file(master_of(a))
+                move(m, m + ".old")
+                wcopy(m + ".old", m)
+                wremove(m + ".old")
+                assert sha_file(m) == old
             for nm, change, after in (
+                    ("RD2i_txt_edited", lambda a: wappend(master_of(a), b"\n// newer\n"), "asked again"),
+                    ("RD2j_txt_edited_same_size_and_time", same_size_and_time, "asked again"),
+                    ("RD2k_txt_replaced_same_content", same_content_other_file, "asked again"),
+                    ("RD2l_txt_open_for_writing", lambda a: hold(master_of(a), w32.GENERIC_READ | w32.GENERIC_WRITE, 7),
+                     "locked"),
+                    ("RD2m_journal_cannot_be_read", lambda a: hold(os.path.join(txdirs(a)[0], "journal"), w32.GENERIC_READ, 0),
+                     "locked"),
                     ("RD2a_txt_removed", lambda a: wremove(master_of(a)), "refused"),
                     ("RD2b_txt_is_a_folder", lambda a: (wremove(master_of(a)), wmkdirs(master_of(a))), "refused"),
                     ("RD2c_txt_cannot_be_read", lock_txt, "locked"),
@@ -6216,7 +6301,7 @@ def recovery_access(part):
                 v1 = g.view()
                 ok = [first, "recover" not in g.commands(), "Recovery did not start." in v1["text"]]
                 if held:
-                    ok += [unusable(g, a), "can't be read" in v1["text"]]
+                    ok += [unusable(g, a), any(x in v1["text"] for x in ("can't be read", "couldn't be checked", "Another Updater"))]
                     w32.close(held.pop())
                     g.panel("check")
                     ok += [ordinary(g, a), g.app.binding == bound, "recover" not in g.commands()]

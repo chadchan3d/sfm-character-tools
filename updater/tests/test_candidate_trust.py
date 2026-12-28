@@ -39,7 +39,7 @@ PKG = "updater/sfm_character_tools_updater/"
 CHANGED = {
     "__init__.py": "c5f8ecf8294e237f15167c720d404f1c542a79885ce0164f92a0425002005861",
     "backend.py": "91972b8c822a6de169128651c424ae5215505646404ecdab60ba62ee5fd010ea",
-    "gui/admission.py": "2d35de451f8e5b5a0763dcc425cf131da04f4c3fb1efa4b6daf894515ff1ff98",
+    "gui/admission.py": "69830c14687c23a7e96d1252464b4df6db802dfd0b3fb9dd0d390f8299ae4dff",
     "gui/app.py": "24f723de0dc062b056667b477d55c810c6626a97fef2c28fc3eb93ac1ba47126",
     "hooks.py": "cd3faa106c38ab469c4fd6525296fe3585f4592299195b4bdf6c75ae6084a01b",
     "messages.py": "49d3de4ae70994ceb18259de461a385ef2cc5e14a0a942334cc68ee0c2ac366e",

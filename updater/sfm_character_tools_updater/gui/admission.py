@@ -12,7 +12,8 @@ Read-only: nothing is created, locked or written. The plan and the expected stat
 the worker's recovery repeats its own checks under the installation lock whatever is answered here.
 
 `look` is for every other interrupted update too. While the TXT is there it judges nothing about the update (the
-worker does): it only identifies the installation, so that a recovery starts for exactly the one that was shown.
+worker does): it only identifies the installation, its TXT and the update's records, so that a recovery starts for
+exactly what was shown. What can't be identified with certainty is refused.
 """
 import json
 import os
@@ -162,21 +163,45 @@ def _folder(path):
     return found
 
 
+def _txt(layout):
+    """The active TXT itself: its physical file and its content, read while nobody can be writing to it."""
+    if w32.attrs(layout.master) & w32.FILE_ATTRIBUTE_REPARSE_POINT:  # also when there are no attributes to read
+        raise _No("unreadable", "the TXT is not a plain file")
+    h, err = w32.create_file(layout.master, w32.GENERIC_READ, w32.FILE_SHARE_READ, w32.OPEN_EXISTING)
+    if h is None:
+        raise _No("unreadable", "the TXT: %s" % w32.ename(err))
+    try:
+        found = {"file_id": w32.file_id(h), "sha256": w32.sha_handle(h)[0]}
+    finally:
+        w32.close(h)
+    if None in found.values():
+        raise _No("unreadable", "the TXT can't be identified")
+    return found
+
+
+def _record(path):
+    """The content of an update's record. An update that was interrupted early may have none."""
+    if _absent(path):
+        return "absent"
+    found = (w32.path_identity(path) or {}).get("sha256")
+    if found is None:
+        raise _No("unchecked", "%s can't be read" % os.path.basename(path))
+    return found
+
+
 def _identify(layout):
-    """The physical installation with an unfinished update: its folders and every record of an update."""
+    """The physical installation with an unfinished update: its folders, its TXT and every record of an update."""
     names = [] if _absent(layout.txroot) else sorted(os.listdir(layout.txroot))
-    record = lambda *parts: (w32.path_identity(os.path.join(layout.txroot, *parts)) or {}).get("sha256")
-    return {"path": layout.cfg, "txt": "present", "folders": {k: _folder(p) for k, p in (
+    record = lambda *parts: _record(os.path.join(layout.txroot, *parts))
+    return {"path": layout.cfg, "txt": _txt(layout), "folders": {k: _folder(p) for k, p in (
         ("cfg", layout.cfg), ("auth", layout.auth), ("updater", layout.upd), ("transactions", layout.txroot))},
             "transactions": [[n, _folder(os.path.join(layout.txroot, n)), record(n, "intent.json"), record(n, "journal")]
                              for n in names]}
 
 
 def _review(layout):
-    if "sha256" not in (observe_path(layout.master) or {}):
-        raise _No("unreadable", "the TXT can't be read")
     first = _identify(layout)
-    if _absent(layout.master) or _identify(layout) != first:
+    if _identify(layout) != first:
         raise _No("busy", "the installation changed while it was read")
     return first
 
