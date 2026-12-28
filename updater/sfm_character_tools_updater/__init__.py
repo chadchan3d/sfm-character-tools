@@ -16,6 +16,6 @@ VERSION is the application version (first public version 0.1.0). Animation-group
 versioned separately (data-v1.0.0, ...).
 """
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 TX_SCHEMA = "sct-updater-tx-1"
 PREP_SCHEMA = "sct-updater-prep-2"

@@ -1,6 +1,6 @@
 # SFM Control Group Updater: packaging (L-5)
 
-**Application:** SFM Control Group Updater **v0.1.0**, a Windows x64 one-folder application.
+**Application:** SFM Control Group Updater **v0.1.1**, a Windows x64 one-folder application.
 **Data:** animation-group data releases are versioned separately (`data-v1.0.0`, ...).
 
 ## 1. Build recipe (reproducible)

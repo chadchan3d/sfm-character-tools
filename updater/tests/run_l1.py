@@ -10,13 +10,16 @@ directory. Nothing here reads the live installation except through the read-only
 fingerprint tool, and nothing writes to it.
 
   run_l1.py setup  --run RUN --game GAME --p1-preservation DIR --g3-source FILE --py27 EXE
-  run_l1.py groups --run RUN --game GAME --py27 EXE --label LABEL --groups A,B,...
+  run_l1.py groups --run RUN --game GAME --py27 EXE --label LABEL --groups A,B,... --software-zip ZIP
+
+The installed-software fixture is the published v1.1.0 release (ZIP, pinned by SHA-256): a clean checkout
+cannot supply its exact bytes, because some released files use CRLF line endings.
 
 Groups: A B C D E F G H I J K N X W (L-1, rerun as L-2/L-3 regression), M O W3 (L-2: Use Another
 TXT and Get Official Data from a local signed package; rerun as L-3 regression) and Q W4 (L-3: Get
 Official Data online -- explicit check and bounded download against a loopback GitHub stand-in, and
-the shipping worker's network boundary including one explicit query of the real, empty official
-release list) and U (L-4 with its usability refinement: the GUI's three actions end-to-end, the
+the shipping worker's network boundary including explicit queries of the real official release
+list, which holds data-v1.0.0) and U (L-4 with its usability refinement: the GUI's three actions end-to-end, the
 replacement confirmation, user backups, recovery, worker containment and staging cleanup, driving the
 real Tkinter App with its bounded worker). Run with a Python that provides the `cryptography` package (the isolated
 qualification environment).
@@ -31,6 +34,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPDATER = os.path.dirname(HERE)
@@ -219,7 +223,9 @@ def make_install(case, master="G1", gens=("g1",), legacy_lock=True, manifest="g1
     return cfg
 
 
-SOFTWARE_SPEC = os.path.join(UPDATER, "release_tools", "character_tools_software_v1.json")
+SOFTWARE_ZIP_SHA = "0f64eb1306a57f7065db6dcc8419e7e909525a9057af1ee67dce0c8fcc6b8b57"  # published v1.1.0
+SOFTWARE_FILES = 33
+SOFTWARE_PROFILE = "sct-authority-profile-2"
 SOFTWARE_PRODUCER = os.path.join(UPDATER, "release_tools", "make_software_inventory.py")
 INVENTORY_REL = os.path.join("scripts", "sfm", "mainmenu", "SFM Character Tools", "sfm_character_tools_inventory")
 
@@ -229,8 +235,9 @@ def software_dir(*p):
 
 
 def ensure_software():
-    """Stage the qualified software from the repository (refusing non-qualified bytes) and sign its
-    inventory with the per-run TEST key test_a (and, for refusal cases, test_b)."""
+    """Stage the software of the published v1.1.0 ZIP (its production-signed inventory verified and every byte
+    checked against it) and sign the same inventory with the per-run TEST key test_a (and, for refusal cases,
+    test_b)."""
     if os.path.exists(software_dir("signed_a", "sfm_character_tools_inventory.json")):
         return
     ensure_keys()
@@ -242,9 +249,24 @@ def ensure_software():
         if cp.returncode != 0:
             raise RuntimeError("software producer failed: %s" % cp.stderr[-800:])
         return json.loads(cp.stdout.strip().splitlines()[-1])
-    run("stage", "--spec", SOFTWARE_SPEC, "--out", software_dir("usermod"))
+    from sfm_character_tools_updater import official
+    from sfm_character_tools_updater.compat import inventory
+    if not A.software_zip or sha_file(A.software_zip) != SOFTWARE_ZIP_SHA:
+        raise SystemExit("STOP: --software-zip must name the published v1.1.0 ZIP (%s)" % SOFTWARE_ZIP_SHA)
+    inv_rel = "usermod/" + INVENTORY_REL.replace("\\", "/")
+    with zipfile.ZipFile(A.software_zip) as z:
+        data = z.read(inv_rel + ".json")
+        inv = inventory.parse(data)
+        official.verify_signature(data, z.read(inv_rel + ".sig"), inv["signing_key_id"], keys=official.TRUSTED_KEYS)
+        for f in inv["files"]:
+            b = z.read("usermod/" + f["path"])
+            if len(b) != f["byte_length"] or hashlib.sha256(b).hexdigest() != f["sha256"]:
+                raise SystemExit("STOP: release file differs from its signed inventory: %s" % f["path"])
+            wbytes(software_dir("usermod", *f["path"].split("/")), b)
+    spec = software_dir("software_spec.json")
+    wbytes(spec, json.dumps({k: inv[k] for k in ("software", "authority_profile", "files")}, indent=1).encode())
     for k in ("a", "b"):
-        run("sign", "--spec", SOFTWARE_SPEC, "--root", software_dir("usermod"), "--software-version", "1.0.0-test",
+        run("sign", "--spec", spec, "--root", software_dir("usermod"), "--software-version", "1.1.0-test",
             "--private", keyfile("test_" + k, "pem"), "--out", software_dir("signed_" + k))
 
 
@@ -2853,14 +2875,37 @@ def group_Q():
 def audited_worker(nm, step, args):
     netlog = os.path.join(WORK, "results", "ops", "%s__%s.net.json" % (nm, step))
     guard(netlog)
+    os.makedirs(os.path.dirname(netlog), exist_ok=True)  # W4 can run first in a label
     cp = subprocess.run([PY3, "-E", "-s", "-B", "-X", "pycache_prefix=" + NOPYC, os.path.join(SUPPORT, "net_audit.py"),
                          netlog] + args, capture_output=True, text=True, env=ENV, cwd=os.path.join(RUN, "tmp"), timeout=900)
     return cp, (jload(netlog) if os.path.exists(netlog) else None)
 
 
+PUBLISHED_DATA = {"release_tag": "data-v1.0.0", "sequence": 2, "data_version": "1.0.0",
+                  "descriptor_sha256": "8621a7351e4a04612338a927327e96a961842a5959392fe7a8596bdf7df2edaa"}
+
+
+def published_offer(r):
+    """The real check offered exactly the published data release, authenticated with the production key."""
+    return (r.get("outcome") == "AVAILABLE" and r.get("offer") == PUBLISHED_DATA
+            and r.get("repository") == CONFIRMED_REPOSITORY and r.get("message") == PRODUCT_MESSAGE("AVAILABLE") % "1.0.0")
+
+
+def PRODUCT_MESSAGE(key):
+    from sfm_character_tools_updater.messages import MESSAGES
+    return MESSAGES[key]
+
+
+def github_hosts_only(net):
+    """Lookups name api.github.com and the release-asset hosts the product allows, over HTTPS, and nothing else."""
+    from sfm_character_tools_updater import discovery
+    hosts = {e[1] for e in (net or []) if e[0] == "socket.getaddrinfo"}
+    return "api.github.com:443" in hosts and hosts <= {"api.github.com:443"} | {h + ":443" for h in discovery.ASSET_HOSTS}
+
+
 def group_W4():
     """The SHIPPING worker's network boundary (no seams): only check-official/download-official use
-    the network, only to api.github.com; one explicit query of the real official release list."""
+    the network, only to GitHub; explicit queries of the real official release list."""
     R = []
     ensure_l3_packages()
     from sfm_character_tools_updater import discovery
@@ -2899,7 +2944,7 @@ def group_W4():
                            "connection" % real0[0] if v else "unexpected %s" % [(x["outcome"], x["net"]) for x in steps],
                            {"real_status_before": real0, "real_status_after": real1}))
 
-    nm = "W4b_shipping_real_check_empty"
+    nm = "W4b_shipping_real_check_published"
     cfg = make_install(nm)
     before = tree(cfg, include_staging=True)
     out = os.path.join(WORK, "results", "ops", nm + "__check.json")
@@ -2907,18 +2952,16 @@ def group_W4():
     cp, net = audited_worker(nm, "check", ["check-official", "--installation", cfg, "--result", out])
     r = jload(out) if os.path.exists(out) else {}
     hosts = {e[1] for e in (net or []) if e[0] == "socket.getaddrinfo"}
-    if r.get("outcome") == "NONE_PUBLISHED":
-        v = (r.get("releases_listed") == 0 and r.get("repository") == CONFIRMED_REPOSITORY and "offer" not in r
-             and "No official data has been published yet" in (r.get("message") or "")
-             and hosts == {"api.github.com:443"} and tree(cfg, include_staging=True) == before and "trace" not in r)
-        why = ("explicit real query of %s: empty release list -> NONE_PUBLISHED (not an update, not an error); "
-               "lookups only api.github.com:443; nothing written" % discovery.RELEASES_URL)
-    else:
-        v, why = False, "real query did not return the empty list (%s): inconclusive" % r.get("outcome")
+    v = (published_offer(r) and r.get("data_releases") == 1 and github_hosts_only(net)
+         and tree(cfg, include_staging=True) == before and "trace" not in r)
+    why = ("explicit real query of %s: %s release(s) listed, one data release, authenticated with the production key "
+           "and offered (data-v1.0.0, sequence 2); lookups only %s; nothing written" % (
+               discovery.RELEASES_URL, r.get("releases_listed"), ", ".join(sorted(hosts)))
+           if v else "unexpected %s, hosts %s" % (r.get("outcome"), sorted(hosts)))
     R.append(finalize_case(nm, cfg, [{"rc": cp.returncode, "net": net, **r}], "PASS" if v else "FAIL",
                            why if v else "%s / %s" % (why, r.get("details"))))
 
-    nm = "W4c_shipping_real_download_absent_release"
+    nm = "W4c_shipping_real_download_unreviewed_descriptor"
     cfg = make_install(nm)
     before = tree(cfg, include_staging=True)
     out = os.path.join(WORK, "results", "ops", nm + "__download.json")
@@ -2928,10 +2971,13 @@ def group_W4():
     r = jload(out) if os.path.exists(out) else {}
     hosts = {e[1] for e in (net or []) if e[0] == "socket.getaddrinfo"}
     v = (r.get("outcome") == "REFUSED" and "changed or was removed" in (r.get("message") or "")
-         and hosts == {"api.github.com:443"} and tree(cfg, include_staging=True) == before)
+         and (r.get("details") or {}).get("reason") == "descriptor differs from the one checked"
+         and github_hosts_only(net) and tree(cfg, include_staging=True) == before)
     R.append(finalize_case(nm, cfg, [{"rc": cp.returncode, "net": net, **r}], "PASS" if v else "FAIL",
-                           "real download of data-v1.0.0 before any release exists -> RELEASE_CHANGED (not found); "
-                           "nothing written" if v else "unexpected %s / %s" % (r.get("outcome"), r.get("details"))))
+                           "real download of data-v1.0.0 naming a descriptor other than the published one -> "
+                           "RELEASE_CHANGED before any data file is downloaded; lookups only %s; nothing written" % (
+                               ", ".join(sorted(hosts))) if v else "unexpected %s / %s / %s" % (
+                               r.get("outcome"), r.get("details"), sorted(hosts))))
 
     nm = "W4d_shipping_rejects_network_test_options"
     cfg = make_install(nm)
@@ -3812,23 +3858,26 @@ def group_P():
 
     # P1 profile, pins and qualified software identities
     nm = "P1_profile_pins_and_qualified_software"
-    spec = json.load(open(SOFTWARE_SPEC, encoding="utf-8"))
-    pins_ok = set(candidate.PINS.values()) == (set(prof.PROFILE_1["compiler"].values()) | {
-        v for k, v in prof.PROFILE_1["validator_provider"].items() if k.endswith(".py")})
+    spec = json.load(open(software_dir("software_spec.json"), encoding="utf-8"))
+    pins_ok = set(candidate.PINS.values()) == (set(prof.CURRENT["compiler"].values()) | {
+        v for k, v in prof.CURRENT["validator_provider"].items() if k.endswith(".py")})
     staged = {f["path"]: sha_file(software_dir("usermod", *f["path"].split("/"))) for f in spec["files"]}
     signed = json.load(open(software_dir("signed_a", "sfm_character_tools_inventory.json"), encoding="utf-8"))
-    v = (pins_ok and prof.contract_sha256(prof.PROFILE_1) == prof.PROFILE_SHA256["sct-authority-profile-1"]
-         and len(spec["files"]) == 31 and all(staged[f["path"]] == f["sha256"] for f in spec["files"])
+    v = (pins_ok and prof.PROFILE_SHA256 == {SOFTWARE_PROFILE: prof.contract_sha256(prof.CURRENT)}
+         and len(spec["files"]) == SOFTWARE_FILES and all(staged[f["path"]] == f["sha256"] for f in spec["files"])
          and {f["role"] for f in spec["files"]} >= set(prof.REQUIRED_ROLES)
-         and signed["profile_contract_sha256"] == prof.PROFILE_SHA256["sct-authority-profile-1"]
+         and signed["authority_profile"] == SOFTWARE_PROFILE
+         and signed["profile_contract_sha256"] == prof.PROFILE_SHA256[SOFTWARE_PROFILE]
          and signed["runtime_api_version"] == "1.0.0-b2a"
          and signed["runtime_build_id"] == "package-boundary-corrected-2026-09-22"
-         and not any(f["path"].endswith((".pyc", ".txt", ".json", ".sfmsidecar")) for f in signed["files"]))
+         and not any(f["path"].endswith((".pyc", ".txt", ".sfmsidecar")) for f in signed["files"])
+         and {f["path"].rsplit("/", 1)[1]: f["role"] for f in signed["files"] if f["path"].endswith(".json")}
+         == {"cpm_pose_profiles_v1.json": "cpm_pose_registry", "cpm_body_profiles_v1.json": "cpm_body_registry"})
     R.append(finalize_case(nm, None, [{"profile_sha256": prof.PROFILE_SHA256, "files": len(spec["files"])}],
                            "PASS" if v else "FAIL",
-                           "profile pins equal the updater's pins; 31 qualified software files staged byte-exact; all "
-                           "required roles; the signed inventory names profile, contract hash, runtime API/build; no "
-                           "mutable or bytecode files listed" if v else "unexpected"))
+                           "profile pins equal the updater's pins; the 33 files of the published v1.1.0 inventory staged "
+                           "byte-exact; all required roles; the signed inventory names profile, contract hash, runtime "
+                           "API/build; no mutable or bytecode files listed (only the two static CPM registries are JSON)" if v else "unexpected"))
 
     def official_case(nm, why, expect_key=None, variant="signed_a", alter=None, install=False):
         cfg = make_install(nm, software=variant or False)
@@ -3840,12 +3889,12 @@ def group_P():
         st = official_prep(nm, "prep", cfg, pkgdir("G3_s5"))
         steps = [st]
         if expect_key is None:
-            ok_ = st["outcome"] == "PREPARED" and (st.get("official") or {}).get("software", {}).get("files") == 31
+            ok_ = st["outcome"] == "PREPARED" and (st.get("official") or {}).get("software", {}).get("files") == SOFTWARE_FILES
             if install and ok_:
                 steps.append(install_fn(nm, "install", cfg, st["prepid"], st["confirm_sha"], accept=True, trust=True))
                 fin, d = final_is(cfg, ("G3", "g3"))
                 ok_ = steps[-1]["outcome"] == "COMPLETE" and fin and (steps[-1].get("software") or {}).get(
-                    "authority_profile") == "sct-authority-profile-1"
+                    "authority_profile") == SOFTWARE_PROFILE
         else:
             ok_ = (st["outcome"] == "REFUSED" and st.get("message") == MESSAGES_[expect_key]
                    and tree(cfg, include_staging=True) == before)
@@ -3855,7 +3904,7 @@ def group_P():
 
     from sfm_character_tools_updater.messages import MESSAGES as MESSAGES_
     install_fn = install
-    official_case("P2_qualified_installation_accepted", "qualified test installation (31 files, test-signed inventory): "
+    official_case("P2_qualified_installation_accepted", "qualified test installation (33 files, test-signed inventory): "
                   "official prepared with the verified software summary, installed exact G3, re-verified at install",
                   install=True)
 
@@ -3954,7 +4003,7 @@ def group_P():
         if expect is None:
             fin, d = final_is(cfg, want)
             ok_ = (pr["outcome"] == "PREPARED" and st["outcome"] == "COMPLETE" and fin
-                   and (st.get("software") or {}).get("files") == 31
+                   and (st.get("software") or {}).get("files") == SOFTWARE_FILES
                    and (kind != "import" or list((backups(cfg) or {}).values()) == [SHA["G1"]]))
         else:
             ok_ = (pr["outcome"] == "PREPARED" and st["outcome"] == "REFUSED" and st.get("message") == MESSAGES_[expect]
@@ -4025,8 +4074,8 @@ def group_P():
                 and ch["tls"]["ca_certificates"] > 0 and ch["tls"]["ok"] and ch["profile_matches_pins"]["ok"])
     v = closure_ok(rc) and closure_ok(rc2)
     R.append(finalize_case(nm, cfg, [rc, rc2], "PASS" if v else "FAIL",
-                           "packaged worker from a clean copy: frozen 0.1.0; every sys.path entry and loaded module from "
-                           "the bundle (also with PYTHONPATH/PYTHONHOME/PATH pointing at the development Python); pinned "
+                           "packaged worker from a clean copy: frozen " + PRODUCT_VERSION() + "; every sys.path entry and "
+                           "loaded module from the bundle (also with PYTHONPATH/PYTHONHOME/PATH pointing at the development Python); pinned "
                            "sources verified in the bundle; Ed25519 RFC 8032 vector; TLS trust store loaded" if v else
                            "unexpected %s / %s" % (rc.get("outcome"), rc.get("checks"))))
 
@@ -4083,11 +4132,12 @@ def group_P():
              and w[3].get("message") == MESSAGES_["SOFTWARE_UNVERIFIED"] and ok_i0 and not txdirs(cfg2)
              and not bk and backups(cfg2) is None
              and w[4].get("outcome") == "REFUSED" and w[4].get("message") == MESSAGES_["PACKAGE_UNTRUSTED"]
-             and tree(cfg3, include_staging=True) == before3 and w[5].get("outcome") in ("NONE_PUBLISHED",))
+             and tree(cfg3, include_staging=True) == before3 and published_offer(w[5]))
         why = ("packaged shipping worker (real query CLEAR; the product trusts no test key): Update Using SFM's TXT and "
                "Choose Another TXT File compile and prepare, then refuse installation because the test-signed software "
                "inventory cannot be verified (nothing changed, no backup made); Get Published Version refuses a "
-               "test-signed package as unsigned and reads the real release list over TLS -> NONE_PUBLISHED")
+               "test-signed package as unsigned, reads the real release list over TLS, authenticates data-v1.0.0 with "
+               "the production key and offers it")
     else:
         v, why = False, "real process status not CLEAR (%s/%s): inconclusive" % (real0[0], real1[0])
     R.append(finalize_case(nm, cfg, w, "PASS" if v else "FAIL", why if v else "%s %s" % (
@@ -5647,6 +5697,7 @@ def main():
     ap.add_argument("--outside-target")
     ap.add_argument("--bundle", help="L-5: the built one-folder application to copy into a clean directory")
     ap.add_argument("--bundle-manifest", help="L-5: the build's bundle_manifest.json")
+    ap.add_argument("--software-zip", help="the published v1.1.0 ZIP, source of the installed-software fixture")
     ap.add_argument("--process-default", default="clear",
                     help="process form injected into every test operation that does not set one ('' = real query)")
     A = ap.parse_args()
