@@ -3440,7 +3440,7 @@ def group_U():
             v = (st["killed"] and v1["screen"] == "recovery" and actions_off(v1) and v1["text"] == "Choose Recover to finish it."
                  and v1["heading"] == "An update was interrupted"
                  and v2["heading"] == "Update completed" and REBUILT_BY_RECOVERY == v2["text"] and actions_on(v2) and ok
-                 and g.commands() == ["status", "recover", "status"])
+                 and g.commands() == ["status", "recovery-check", "recovery-check", "recover", "status"])
             why = "interrupted update -> recovery screen (actions unavailable) -> Recover -> 'Update completed'; exact set"
         else:
             v = (st["killed"] and v1["screen"] == "recovery" and v2["screen"] == "recovery"
@@ -5305,7 +5305,8 @@ def group_Z2():
         n = g.commands()
         g.app.worker_argv = test_worker_argv()
         views = [v1]
-        ok = g.view() == v1 and n.count("install") == 1 and "recover" not in n and n[-1] == "status"
+        ok = g.view() == v1 and n.count("install") == 1 and "recover" not in n and n[-2:] == (
+            ["status", "recovery-check"] if screen == "recovery" else ["install", "status"])
         if screen == "recovery":
             ok = ok and v1["panel_buttons"] == ["recover"] and actions_off(v1)
             g.panel("recover")
@@ -5519,7 +5520,7 @@ def group_Z4():
         g.app.on_close()
         g.pump(lambda: g.app.closed, 60)
         n2 = g.commands()
-        want = ["status", "prepare-import", "install"] + (["status"] if inject and "raise_at" in inject else [])
+        want = ["status", "prepare-import", "install"] + (["status", "recovery-check"] if screen == "recovery" else [])
         v = (harmless and open_ and still and v1["heading"] == heading and v1["screen"] == screen and n == want and inst == [run.pid]
              and g.app.closed and g.close_texts == [] and n2[len(n):] == (["discard-prepared"] if screen == "stopped" else
                                                                           [])
@@ -5748,7 +5749,8 @@ def group_Z3():
 def recovery_access(part):
     """Candidate 3, finding R1: a requested folder stays the selected one, and a folder whose TXT an interrupted update
     has moved away is open for its recovery only. A is interrupted and not detected; B is a healthy detected decoy.
-    Steam is never asked here: the detected folders are given to the window. `part` is one of three independent parts."""
+    Steam is never asked here: the detected folders are given to the window. `part` is one of five independent parts.
+    Parts 4 and 5 are Candidate 4's: a recovery offered while the TXT is there (C1), and the 30 second limit (C2)."""
     from sfm_character_tools_updater import journal as jr
     from sfm_character_tools_updater import supervisor
     from sfm_character_tools_updater.gui import admission, app as gapp
@@ -5945,7 +5947,7 @@ def recovery_access(part):
                 a = interrupted(nm, stop)
                 g = Gui(a, installations=[], requested=sfm(a))
                 v0 = g.view()
-                ok = [os.path.exists(master_of(a)) != away, (g.app.binding is not None) == away, actions_off(v0),
+                ok = [os.path.exists(master_of(a)) != away, g.app.binding is not None and (g.app.binding.get("txt") != "present") == away, actions_off(v0),
                       v0["panel_buttons"] == ["recover"]]
                 g.panel("recover")
                 v1 = g.view()
@@ -6115,13 +6117,13 @@ def recovery_access(part):
                               {"checks": ok}))
 
             # RA9 closing or taking too long while the interrupted update is read
-            real_inspect, clock = admission.inspect, Clock()
+            real_look, clock = admission.look, Clock()
             for nm in ("RA9a_close_while_reading", "RA9b_reading_takes_too_long"):
                 a = interrupted(nm)
                 before, go = tree(a, True), []
                 g = Gui(a, installations=[], requested=sfm(a), clock=clock)
                 first = recovery_only(g, a)
-                admission.inspect = lambda cfg: (go.append(1), time.sleep(1.5), real_inspect(cfg))[2]
+                admission.look = lambda cfg: (go.append(1), time.sleep(1.5), real_look(cfg))[2]
                 try:
                     g.app.panel_buttons["recover"].invoke()
                     g.pump(lambda: bool(go), 30)
@@ -6132,13 +6134,203 @@ def recovery_access(part):
                     else:
                         clock.t += 31
                         g.pump(lambda: g.app.looking is None, 5)
-                        admission.inspect = real_inspect
+                        admission.look = real_look
                         g.settle()
                         ok, views = [first, recovery_only(g, a)], [g.view()]
                 finally:
-                    admission.inspect = real_inspect
+                    admission.look = real_look
                 ok += [tree(a, True) == before, "recover" not in g.commands()]
                 R.append(gui_case(nm, a, g, all(ok), "no recovery starts from it", views, {"checks": ok}))
+        if part == 4:
+            PRESENT = "act_moved_forward_1"  # the last moment before the TXT is moved away
+
+            def ordinary(g, cfg):
+                v, b = g.view(), g.app.binding
+                return (v["screen"] == "recovery" and actions_off(v) and v["panel_buttons"] == ["recover"]
+                        and g.app.cfg == cfg and b is not None and b.get("txt") == "present")
+
+            def replaced_by_copy(a, stop_at, c=None):
+                """A is moved away; at its path is now a copy of another interrupted installation."""
+                c = c or interrupted(os.path.basename(os.path.dirname(txdirs(a)[0])) + txdirs(a)[0][-8:], stop_at)
+                move(sfm(a), sfm(a) + "_moved")
+                copy(sfm(c), sfm(a))
+
+            # RD1 the deciding case. The same steps without a change are the control: ordinary recovery works.
+            for nm, change in (("RD1a_replaced_by_a_copy_without_txt", True), ("RD1b_control_ordinary_recovery", False)):
+                a, b = interrupted(nm, PRESENT), make_install(nm + "_B")
+                del targets[:]
+                g = Gui(a, installations=[b], requested=sfm(a))
+                ok, views = [os.path.exists(master_of(a)), ordinary(g, a)], [g.view()]
+                if change:
+                    replaced_by_copy(a, AWAY)
+                    ok += [not os.path.exists(master_of(a))]
+                before, moved, decoy = tree(a, True), sfm(a) + "_moved", tree(b, True)
+                kept = tree(moved, True) if change else None
+                g.panel("recover")
+                views.append(g.view())
+                if change:
+                    ok += ["recover" not in [c for c, t in targets], tree(a, True) == before, tree(moved, True) == kept,
+                           unusable(g, a), "Recovery did not start." in views[-1]["text"],
+                           "its records don't match this folder" in views[-1]["text"]]
+                    g.app.on_recover()
+                    g.panel("check")
+                    ok += ["recover" not in [c for c, t in targets], unusable(g, a), tree(a, True) == before]
+                else:
+                    ok += [[c for c, t in targets].count("recover") == 1, views[-1]["heading"] == "Update completed",
+                           actions_on(views[-1]), final_is(a, ("G3", "g3"))[0]]
+                ok += [tree(b, True) == decoy, {norm(t) for c, t in targets} == {norm(a)}]
+                R.append(gui_case(nm, a, g, all(ok), "no recovery and no change; the copied update is refused; B is not used" if
+                                  change else "recovered by one explicit Recover", views, {"checks": ok, "targets": list(targets)}))
+
+            # RD2 what else can change after an ordinary recovery was offered
+            def lock_txt(a):
+                held.append(w32.create_file(master_of(a), w32.GENERIC_READ, 0, w32.OPEN_EXISTING)[0])
+                assert held[-1] is not None
+
+            def new_auth(a):
+                keep = os.path.join(WORK, "aside", os.path.basename(sfm(a)))
+                os.makedirs(os.path.dirname(keep), exist_ok=True)
+                move(os.path.join(a, "sfm_shared_authority"), keep)
+                copy(keep, os.path.join(a, "sfm_shared_authority"))
+
+            def whole_copy(a):
+                move(sfm(a), sfm(a) + "_moved")
+                copy(sfm(a) + "_moved", sfm(a))
+            from sfm_character_tools_updater import w32
+            for nm, change, after in (
+                    ("RD2a_txt_removed", lambda a: wremove(master_of(a)), "refused"),
+                    ("RD2b_txt_is_a_folder", lambda a: (wremove(master_of(a)), wmkdirs(master_of(a))), "refused"),
+                    ("RD2c_txt_cannot_be_read", lock_txt, "locked"),
+                    ("RD2d_data_folder_replaced", new_auth, "asked again"),
+                    ("RD2e_installation_copied", whole_copy, "asked again"),
+                    ("RD2f_other_interrupted_copy", lambda a: replaced_by_copy(a, PRESENT), "asked again"),
+                    ("RD2g_journal_changed", lambda a: wappend(os.path.join(txdirs(a)[0], "journal"), b"x"), "asked again"),
+                    ("RD2h_recovered_elsewhere", lambda a: recover("RD2h", "other", a), "healthy")):
+                a, held = interrupted(nm, PRESENT), []
+                del targets[:]
+                g = Gui(a, installations=[], requested=sfm(a))
+                first, bound = ordinary(g, a), g.app.binding
+                change(a)
+                before = tree(a, True) if not held else None
+                g.panel("recover")
+                v1 = g.view()
+                ok = [first, "recover" not in g.commands(), "Recovery did not start." in v1["text"]]
+                if held:
+                    ok += [unusable(g, a), "can't be read" in v1["text"]]
+                    w32.close(held.pop())
+                    g.panel("check")
+                    ok += [ordinary(g, a), g.app.binding == bound, "recover" not in g.commands()]
+                    g.panel("recover")
+                    ok += [final_is(a, ("G3", "g3"))[0], actions_on(g.view())]
+                else:
+                    ok += [tree(a, True) == before]
+                    ok += ([unusable(g, a)] if after == "refused" else [actions_on(v1)] if after == "healthy" else
+                           [ordinary(g, a), g.app.binding != bound])
+                    idle(g, 0.5)
+                    ok += ["recover" not in g.commands(), tree(a, True) == before]
+                R.append(gui_case(nm, a, g, all(ok), "the shown recovery does not start; " + after, [v1, g.view()],
+                                  {"checks": ok}))
+
+            # RD3 the folder changes between the status check and the first reading: what is there now decides
+            nm = "RD3_changed_before_the_page"
+            a, real_look, before, c = interrupted(nm, PRESENT), admission.look, [], interrupted(nm + "_other")
+
+            def changed_first(cfg):
+                if not before:
+                    replaced_by_copy(a, AWAY, c)
+                    before.append(tree(a, True))
+                return real_look(cfg)
+            admission.look = changed_first
+            try:
+                g = Gui(a, installations=[], requested=sfm(a))
+            finally:
+                admission.look = real_look
+            ok = [len(before) == 1, unusable(g, a), tree(a, True) == before[0], "recover" not in g.commands()]
+            R.append(gui_case(nm, a, g, all(ok), "never offered", [g.view()], {"checks": ok}))
+
+            # RD4 Close while an operation's result waits for that reading: the result is shown, then Close closes
+            for nm in ("RD4a_close_with_a_result", "RD4b_close_without_one"):
+                a, go = interrupted(nm, PRESENT), []
+                g = Gui(a, installations=[], requested=sfm(a))
+                before = tree(a, True)
+                admission.look = lambda cfg: (go.append(1), time.sleep(1.5), real_look(cfg))[2]
+                try:
+                    if nm.endswith("result"):
+                        g.app._after_status({"outcome": "STATUS", "recovery_needed": True}, note="An earlier result.")
+                    else:
+                        g.app.panel_buttons["recover"].invoke()
+                    g.pump(lambda: bool(go), 30)
+                    g.app.on_close()
+                    ok = [g.close_texts == [], g.app.closed != nm.endswith("result")]
+                    if not g.app.closed:
+                        v1 = g.view()
+                        ok += [unusable(g, a), v1["text"].startswith("An earlier result.")]
+                        idle(g, 2)
+                        ok += [g.view() == v1]
+                        g.app.on_close()
+                        ok += [g.app.closed]
+                finally:
+                    admission.look = real_look
+                time.sleep(1.6)
+                ok += [tree(a, True) == before, "recover" not in g.commands()]
+                R.append(gui_case(nm, a, g, all(ok), "nothing starts; the late answer is ignored", [], {"checks": ok}))
+        if part == 5:
+            # RE a finished, favorable answer that is first looked at just before, at and after the 30 second limit
+            real_bg = gapp.Background
+            for where, stop in (("txt_present", "act_moved_forward_1"), ("txt_away", AWAY)):
+                for when, after in (("29_9", 29.9), ("30_0", 30.0), ("30_1", 30.1)):
+                    nm, clock, made = "RE1_%s_%s" % (where, when), Clock(), []
+                    a = interrupted(nm, stop)
+                    g = Gui(a, installations=[], requested=sfm(a), clock=clock)
+                    before, bound = tree(a, True), g.app.binding
+                    ok = [bound is not None, g.view()["screen"] == "recovery"]
+
+                    def background(work, failed, clock=clock, made=made, after=after):
+                        """The real reading, really finished, before the window's thread can look at it."""
+                        job = real_bg(work, failed)
+                        if not made:
+                            made.append((job.done.wait(60), job.value.binding))
+                            clock.t += after  # the window was busy until now
+                        return job
+                    gapp.Background = background
+                    try:
+                        g.panel("recover")
+                        v1 = g.view()
+                    finally:
+                        gapp.Background = real_bg
+                    ok += [made == [(True, bound)]]  # finished, and it would have allowed the recovery
+                    if after < 30:
+                        ok += [g.commands().count("recover") == 1, v1["heading"] == "Update completed",
+                               final_is(a, ("G3", "g3"))[0]]
+                    else:
+                        idle(g, 0.6)
+                        ok += ["recover" not in g.commands(), tree(a, True) == before, g.view() == v1, g.app.looking is None,
+                               v1["screen"] == "recovery", "Recovery did not start." in v1["text"], actions_off(v1)]
+                        g.panel("recover")  # a new explicit choice, read in time
+                        ok += [g.commands().count("recover") == 1, final_is(a, ("G3", "g3"))[0]]
+                    R.append(gui_case(nm, a, g, all(ok), "read in time: recovered, once" if after < 30 else
+                                      "too late: not used, nothing changed; a new Recover works", [v1], {"checks": ok}))
+                # The first reading, for the page itself
+                nm, clock, made = "RE2_%s_page" % where, Clock(), []
+                a = interrupted(nm, stop)
+                before = tree(a, True)
+
+                def background(work, failed, clock=clock, made=made):
+                    job = real_bg(work, failed)
+                    made.append((job.done.wait(60), job.value.binding is not None))
+                    clock.t += 30.0
+                    return job
+                gapp.Background = background
+                try:
+                    g = Gui(a, installations=[], requested=sfm(a), clock=clock)
+                    v1 = g.view()
+                finally:
+                    gapp.Background = real_bg
+                ok = [made == [(True, True)], unusable(g, a), tree(a, True) == before]
+                g.panel("check")
+                ok += [g.view()["screen"] == "recovery", g.app.binding is not None, "recover" not in g.commands()]
+                R.append(gui_case(nm, a, g, all(ok), "Recover isn't offered from a late answer; Check Again reads anew",
+                                  [v1, g.view()], {"checks": ok}))
     finally:
         supervisor.WorkerRun = real_run
     return R
@@ -6149,7 +6341,8 @@ GROUPS = {"A": group_A, "B": group_B, "C": group_C, "D": group_D, "E": group_E, 
           "M": group_M, "O": group_O, "W3": group_W3, "Q": group_Q, "W4": group_W4, "U": group_U, "P": group_P,
           "V": group_V, "Y": group_Y,
           "Y2": group_Y2, "Z": group_Z, "Z2": group_Z2, "Z3": group_Z3, "Z4": group_Z4, "RA": lambda: recovery_access(1),
-          "RB": lambda: recovery_access(2), "RC": lambda: recovery_access(3)}
+          "RB": lambda: recovery_access(2), "RC": lambda: recovery_access(3), "RD": lambda: recovery_access(4),
+          "RE": lambda: recovery_access(5)}
 
 
 def main():

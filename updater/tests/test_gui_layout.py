@@ -108,6 +108,8 @@ def one(pct, width, height):
     app = gapp.App(root, process_status=lambda: pg.ProcessStatus("CLEAR", "", []))
     app.cfg, app.folders = cfg, {gapp.sfm_folder(cfg): cfg}
     app.inst_var.set(gapp.sfm_folder(cfg))
+    # No installation exists here: the reading before the Recover page is answered at once.
+    app._look = lambda then, *more: then(gapp.admission.Answer(binding={"txt": "present"}))
     prepared = {"workflow": "import", "consent_required": True, "prepid": "a" * 32,
                 "source": {"path": r"D:\my files\sfm_defaultanimationgroups with a long name.txt"}}
     official = {"workflow": "official", "consent_required": True, "prepid": "a" * 32, "official": {"data_version": "1.0.0"}}

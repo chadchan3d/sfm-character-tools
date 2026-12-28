@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Recovery-only admission: may the window offer Recover for an SFM folder whose animation-group TXT is missing?
+"""What the window may offer Recover for, read from the disk: once for the page, and again before a recovery starts.
+
+`inspect` is the recovery-only admission of an SFM folder whose animation-group TXT is missing.
 
 An update moves the installed TXT away before it moves the new one in, so an update interrupted between those
 two moves leaves none. Such a folder is not an ordinary installation. It is admitted only for a recovery that
@@ -8,6 +10,9 @@ kind, its record, its journal, every file it moves, and the physical identity of
 
 Read-only: nothing is created, locked or written. The plan and the expected states are the backend's own, and
 the worker's recovery repeats its own checks under the installation lock whatever is answered here.
+
+`look` is for every other interrupted update too. While the TXT is there it judges nothing about the update (the
+worker does): it only identifies the installation, so that a recovery starts for exactly the one that was shown.
 """
 import json
 import os
@@ -25,7 +30,8 @@ ERROR_SHARING_VIOLATION = 32
 
 class Answer(object):
     """`binding` identifies exactly what was admitted (None: refused). Otherwise `kind` is none (no unfinished
-    update) | conflict | busy (another process holds the update) | failed, and `why` is for diagnostics."""
+    update) | conflict | busy (another process holds the update) | failed | unreadable (the TXT is there but can't
+    be read) | unchecked (the folder couldn't be identified), and `why` is for diagnostics."""
 
     def __init__(self, binding=None, kind=None, why=None):
         self.binding, self.kind, self.why = binding, kind, why
@@ -145,6 +151,47 @@ def _inspect(cfg):
     return {"path": layout.cfg, "folders": ids, "txid": txid, "transactions": entries, "k": hits[0],
             "transaction_folder": w32.path_identity(td, True)["file_id"], "intent": jr.sha(recorded),
             "journal": jr.sha(raw)}
+
+
+def _folder(path):
+    if _absent(path):
+        return "absent"
+    found = (w32.path_identity(path, True) or {}).get("file_id")
+    if found is None:
+        raise _No("unchecked", "%s can't be identified" % os.path.basename(path))
+    return found
+
+
+def _identify(layout):
+    """The physical installation with an unfinished update: its folders and every record of an update."""
+    names = [] if _absent(layout.txroot) else sorted(os.listdir(layout.txroot))
+    record = lambda *parts: (w32.path_identity(os.path.join(layout.txroot, *parts)) or {}).get("sha256")
+    return {"path": layout.cfg, "txt": "present", "folders": {k: _folder(p) for k, p in (
+        ("cfg", layout.cfg), ("auth", layout.auth), ("updater", layout.upd), ("transactions", layout.txroot))},
+            "transactions": [[n, _folder(os.path.join(layout.txroot, n)), record(n, "intent.json"), record(n, "journal")]
+                             for n in names]}
+
+
+def _review(layout):
+    if "sha256" not in (observe_path(layout.master) or {}):
+        raise _No("unreadable", "the TXT can't be read")
+    first = _identify(layout)
+    if _absent(layout.master) or _identify(layout) != first:
+        raise _No("busy", "the installation changed while it was read")
+    return first
+
+
+def look(cfg):
+    """Like `inspect`, for a folder with an interrupted update whether or not its TXT is there."""
+    try:
+        layout = Layout(resolve_installation(cfg))
+        return inspect(cfg) if _absent(layout.master) else Answer(_review(layout))
+    except _No as e:
+        return Answer(kind=e.kind, why=e.why)
+    except Stop as e:
+        return Answer(kind="unchecked", why=str(e.details))
+    except OSError as e:
+        return Answer(kind="unchecked", why="%s: %s" % (type(e).__name__, e))
 
 
 def inspect(cfg):

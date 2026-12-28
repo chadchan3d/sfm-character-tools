@@ -472,8 +472,9 @@ class App(object):
         self.prepared = None       # the result of the last successful preparation
         self.recovery_needed = False
         self.refused = False       # the selected folder has not been found usable (yet)
-        self.binding = None        # exactly what was admitted for a recovery while the TXT is missing
-        self.looking = None        # the running look at such an interrupted update (Background)
+        self.binding = None        # exactly the interrupted update that Recover was offered for
+        self.looking = None        # the running look at it (Background)
+        self.unshown = None        # shows an operation's result that waits for that look
         self.screen = None         # home | busy | checking | confirm | wait | stopped | result | recovery
         self.history = []          # every worker result of this session (App.diagnostics)
         self.closed = False
@@ -852,7 +853,7 @@ class App(object):
 
     def _forget(self):
         """Nothing is known about the selected folder until it has been looked at."""
-        self.prepared = self.binding = self.looking = None
+        self.prepared = self.binding = self.looking = self.unshown = None
         self.recovery_needed = False
         self.refused = True
 
@@ -863,13 +864,14 @@ class App(object):
         self.cfg = cfg
         self._start("status", ["status"], None, self._after_status)
 
-    # ------------------------------------------------------------ a folder without its TXT
+    # ------------------------------------------------------------ an interrupted update
     @staticmethod
     def _txt_missing(st):
         return "master" in st and st["master"] is None
 
-    def _look(self, then):
-        """`then(answer)` once the interrupted update of a folder without its TXT has been read."""
+    def _look(self, then, read=None, failed="failed", unshown=None):
+        """`then(answer)` once the selected folder's interrupted update has been read. `failed` is the kind of an
+        answer that doesn't come in time."""
         self._disarm()
         cfg = self.cfg
         if self.screen != "busy":
@@ -877,25 +879,30 @@ class App(object):
             self.status = ("ok", CHECKING)
             self._enable_actions(False)
             self.state_label.configure(text=CHECKING)
-        job = self.looking = Background(lambda stopped: admission.inspect(cfg), admission.Answer(
-            kind="failed", why="not read in time"))
+        read = read or admission.look
         limit = self.clock() + VALIDATE_SECONDS
+        job = self.looking = Background(lambda stopped: read(cfg), admission.Answer(kind=failed, why="not read"))
+        self.unshown = unshown
 
         def poll():
             if self.closed or self.looking is not job:
                 return
-            if not job.done.is_set() and self.clock() < limit:
+            if self.clock() >= limit:  # Before the answer is used: one that is only read now is too late as well.
+                job.stop()
+                found = admission.Answer(kind=failed, why="not read in time")
+            elif not job.done.is_set():
                 self.root.after(25, poll)
                 return
-            self.looking = None
-            found = job.value if job.done.is_set() else admission.Answer(kind="failed", why="not read in time")
+            else:
+                found = job.value
+            self.looking = self.unshown = None
             self._record("recovery-check", {"outcome": found.kind or "ADMITTED", "details": {
                 "why": found.why, "binding": found.binding}})
             then(found)
         poll()
 
     def _show_missing(self, found, note):
-        """The page for a folder without its TXT: recovery only, or not usable at all."""
+        """The page for a folder with an interrupted update or without its TXT: recovery only, or not usable at all."""
         if found.binding is not None:
             self.refused, self.binding = False, found.binding
             self._offer_recovery(note)
@@ -904,9 +911,12 @@ class App(object):
         text = {"none": "SFM's animation-group TXT is missing, and there is no interrupted update to recover.",
                 "conflict": "SFM's animation-group TXT is missing. An interrupted update was found, but its records "
                             "don't match this folder, so Recover isn't available.",
+                "unreadable": "SFM's animation-group TXT is missing or can't be read. The file may be open in another "
+                              "program.",
+                "unchecked": "This SFM folder couldn't be checked.",
                 "busy": "Another Updater window may be working in this folder. Wait until it has finished."}.get(
                     found.kind, "SFM's animation-group TXT is missing, and the interrupted update couldn't be read.")
-        if found.kind != "busy" and os.path.isdir(self._backup_folder()):
+        if found.kind not in ("busy", "unreadable", "unchecked") and os.path.isdir(self._backup_folder()):
             text += "\n\nEarlier copies of your TXT may be in the Backups folder.\n" + self._backup_folder()
         heading = "This SFM folder can't be used now"
         if isinstance(note, str):
@@ -925,12 +935,11 @@ class App(object):
             self.set_status("alert", "This SFM folder couldn't be checked.", COLORS["error"])
             self.show_result("error", *self._text(res))
             return
-        if self._txt_missing(res):
-            self._look(lambda found: self._show_missing(found, note))
-            return
-        if res.get("recovery_needed"):
-            self.refused, self.binding = False, None
-            self._offer_recovery(note)
+        missing = self._txt_missing(res)
+        if missing or res.get("recovery_needed"):
+            read, failed = (admission.inspect, "failed") if missing else (admission.look, "unchecked")
+            self._look(lambda found: self._show_missing(found, note), read, failed, note and (
+                lambda: self._show_missing(admission.Answer(kind=failed, why="closed before it was read"), note)))
             return
         self._show_correspondence(res)
         if note:
@@ -1451,16 +1460,14 @@ class App(object):
 
     # ------------------------------------------------------------ recovery
     def on_recover(self):
-        """The user's explicit choice; nothing else starts a recovery. One admitted without a TXT is read again
-        first, and starts only if it is still exactly the one that was shown."""
+        """The user's explicit choice; nothing else starts a recovery. The interrupted update is read again first,
+        and its recovery starts only if it is still exactly the one that was shown."""
         if self.run is not None or self.looking is not None or not self.recovery_needed:
             return
         bound = self.binding
-        if bound is None:
-            self._recover()
-            return
         self.show_busy(RECOVERING)
-        self._look(lambda found: self._recover() if found.binding == bound else self._recovery_changed())
+        self._look(lambda found: self._recover() if bound is not None and found.binding == bound else
+                   self._recovery_changed())
 
     def _recover(self):
         self._start("recover", ["recover"], RECOVERING, self._after_recover)
@@ -1510,8 +1517,11 @@ class App(object):
             self.report[1]()  # Show the finished operation's result now; its backup may be unchecked.
             return
         if self.looking is not None:
-            self.looking = None  # Only reading: nothing has been started.
-            self._close()
+            show, self.looking, self.unshown = self.unshown, None, None
+            if show is not None:
+                show()  # What an operation did is shown before the window closes.
+            else:
+                self._close()  # Only reading: nothing has been started.
             return
         run, phase = self.run, self.phase
         if run is not None and not run.done.is_set():
