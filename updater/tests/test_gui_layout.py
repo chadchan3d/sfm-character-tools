@@ -33,25 +33,25 @@ def wording(gapp):
     replace, rebuild = {"kind": "replace", "backup": BACKUP}, {"kind": "rebuild"}
     rows = (
         ("completed", recovered("COMPLETE"), MATCH, replace, "success", "Update completed",
-         ["new animation-group TXT and matching", "verified backup", BACKUP], ["restored"]),
+         ["Your new animation-group data is installed.", "verified backup", BACKUP], ["restored"]),
         ("completed_no_backup", recovered("COMPLETE"), MATCH, {"kind": "replace"}, "success", "Update completed",
          ["couldn't be confirmed"], ["verified backup"]),
         ("completed_rebuild", recovered("COMPLETE"), MATCH, rebuild, "success", "Update completed",
          ["was not replaced"], ["ackup", "restored"]),
         ("completed_unknown_kind", recovered("COMPLETE"), MATCH, {}, "success", "Update completed",
-         ["couldn't be confirmed"], ["new animation-group", "not replaced"]),
+         ["couldn't be confirmed", "matches SFM's TXT"], ["new animation-group", "not replaced"]),
         ("completed_then_mismatch", recovered("COMPLETE"), WRONG, replace, "warning", "Update completed",
-         ["doesn't match", BACKUP], ["matching Character Tools data are installed"]),
+         ["doesn't match", BACKUP], ["is installed"]),
         ("restored", recovered("ROLLED_BACK"), MATCH, replace, "success", "Previous installation restored",
-         ["was not completed", BACKUP], ["finished the interrupted", "new animation-group"]),
+         ["The update was not completed.", BACKUP], ["installed", "new animation-group"]),
         ("restored_mismatch", recovered("ROLLED_BACK", state="NEEDS_REBUILD"), MATCH, {}, "warning",
-         "Previous installation restored", ["doesn't match"], ["ackup", "finished the interrupted"]),
+         "Previous installation restored", ["doesn't match"], ["ackup", "installed"]),
         ("kept", recovered("ABANDONED"), MATCH, replace, "success", "Previous installation kept",
-         ["had not replaced anything"], ["finished the interrupted", "new animation-group"]),
+         ["No files were replaced."], ["installed", "new animation-group"]),
         ("usable_but_nothing_settled", recovered(), MATCH, {}, "info", "Nothing to recover", ["changed nothing"],
-         ["finished the interrupted", "restored"]),
+         ["installed", "restored"]),
         ("two_updates", recovered("COMPLETE", "ROLLED_BACK"), MATCH, {}, "warning", "Recovery result uncertain",
-         ["isn't known"], ["finished the interrupted"]))
+         ["isn't known"], ["new animation-group"]))
     out = []
     for name, res, st, facts, kind, heading, says, never in rows:
         got = gapp.recovery_report(res, st, facts)
@@ -159,7 +159,10 @@ def one(pct, width, height):
             "gate": 1, "status": "RUNNING", "blockers": both.blockers}}), ["recover"]),
         ("recovered_completed", lambda: report("COMPLETE", {"kind": "replace", "backup": BACKUP}), []),
         ("recovered_restored", lambda: report("ROLLED_BACK", {"kind": "replace", "backup": BACKUP}), []),
-        ("recovery_uncertain", lambda: app._show_recovered(recovered("COMPLETE"), {"outcome": "ERROR"}, {}), []))
+        ("recovery_uncertain", lambda: app._show_recovered(recovered("COMPLETE"), {"outcome": "ERROR"}, {}), ["check"]),
+        ("missing_txt_refused", lambda: (setattr(app, "_backup_folder", lambda: os.path.dirname(__file__)), app._show_missing(
+            gapp.admission.Answer(kind="conflict"), head + ". " + text + app._backup_note(facts))), ["check"]),
+        ("not_an_sfm_folder", lambda: app.choose_folder(PATH + r"\no such folder"), []))
 
     def settle():
         for _ in range(12):
@@ -176,7 +179,7 @@ def one(pct, width, height):
     bottom = app.state_label.master.winfo_children()
     start = type(app)._start
     for name, show, buttons in pages:
-        app.request, app.recovery_needed = None, False
+        app.request, app.recovery_needed, app.refused, app.cfg = None, False, False, cfg
         show()
         app.__dict__.pop("_start", None)
         settle()

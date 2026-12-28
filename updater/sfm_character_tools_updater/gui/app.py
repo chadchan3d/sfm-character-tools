@@ -37,19 +37,21 @@ from .. import VERSION, process_gate, supervisor, w32
 from ..layout import Layout
 from ..messages import MESSAGES
 from ..official import MAX_MANIFEST_BYTES, MAX_SIDECAR_BYTES, MAX_SOURCE_BYTES, RELEASE_LOG
+from . import admission
 
 TITLE = "SFM Control Group Updater"
 SFM_CFG = os.path.join("steamapps", "common", "SourceFilmmaker", "game", "usermod", "cfg")
 MASTER = "sfm_defaultanimationgroups.txt"
 BACKUP_DIR = "sfm_character_tools_backups"
 BACKUP_NAME = "sfm_defaultanimationgroups_backup_"  # how the names of the Updater's own backups start
-# The amendment's guidance (section 5) with this program's name; always visible.
-REMINDER = ("Save your work. Close Source Filmmaker and the SDK Launcher normally. Keep the Updater open and leave both "
-            "closed until the Updater finishes. Steam may still show Running. Do not click Stop in Steam. It may close "
-            "the Updater too.")
+# The Owner's exact wording (2026-12-28); always visible. The warning's first sentence is bold.
+REMINDER = "Save your work and close SFM and the SDK Launcher. Keep both closed until the update finishes."
+STEAM_WARNING = ("Do not click Stop in Steam.", "It may close the Updater.")
 FOLDER_PICKER_TITLE = "Select your SourceFilmmaker folder"
-STATUS_MATCH = "Installed animation-group TXT and Character Tools data match."
+STATUS_MATCH = "Animation-group data matches SFM's TXT."
+CHECKING = "Checking installation…"
 UPDATING = "Updating Character Tools data…"
+RECOVERING = "Recovering…"
 ABOUT_TITLE = "About SFM Control Group Updater"
 ABOUT = ("SFM uses an animation-group TXT file to organize flex and bone controls.\n\n"
          "ChadChan3D publishes an expanded version of this TXT for SFM Character Tools. If your models have flex or "
@@ -71,7 +73,7 @@ VALIDATE_SECONDS = 30    # for the final file check before the handoff
 CHECKING_SECONDS = 0.3   # a longer file check gets its own page
 BACKUP_SECONDS = 10      # for checking a backup before it is reported
 MAX_RECORD_BYTES = 16 * 1024 * 1024  # the preparation record and the release record
-NAMES = {process_gate.EDITOR: "Source Filmmaker", process_gate.LAUNCHER: "the SDK Launcher"}
+NAMES = {process_gate.EDITOR: "SFM", process_gate.LAUNCHER: "the SDK Launcher"}
 COLORS = {"success": "#1b6e20", "info": "#1f4e8c", "warning": "#8a5a00", "error": "#a11818", "recovery": "#a11818"}
 SUBTLE = "#666666"
 WORKER_OUTCOMES = ("WORKER_MEMORY_LIMIT", "WORKER_FAILED", "WORKER_STOPPED")
@@ -197,6 +199,19 @@ def normalize_choice(folder):
     return None
 
 
+def choice(folder):
+    """The usermod\\cfg folder that a requested folder means, also when its TXT is missing: whether it may be used
+    is decided by looking at it (App._after_status), never by taking another folder instead. None if there is none."""
+    if not folder:
+        return None
+    folder = os.path.normpath(folder)
+    found = [c for c in (folder, os.path.join(folder, "cfg"), os.path.join(folder, "usermod", "cfg"),
+                         os.path.join(folder, "game", "usermod", "cfg"))
+             if os.path.basename(c).lower() == "cfg" and os.path.isdir(c)]
+    updated = [c for c in found if os.path.isdir(os.path.join(c, "sfm_character_tools_updater"))]
+    return normalize_choice(folder) or (updated + found + [None])[0]
+
+
 def sfm_folder(cfg):
     """The SFM folder a user recognizes (…\\SourceFilmmaker) for a `game\\usermod\\cfg` folder."""
     parts = os.path.normpath(cfg).split(os.sep)
@@ -244,7 +259,7 @@ def center_over(win, parent):
 
 # ---------------------------------------------------------------- the pending installation request
 def running(blockers):
-    """Name only what was detected, once each: 'Source Filmmaker', 'the SDK Launcher' or both."""
+    """Name only what was detected, once each: 'SFM', 'the SDK Launcher' or both."""
     found = {b[0] for b in blockers}
     return " and ".join(NAMES[n] for n in process_gate.BLOCKERS if n in found)
 
@@ -374,20 +389,17 @@ def recovery_report(res, st, facts):
         tail = ""
     elif "COMPLETE" in settled:
         heading = "Update completed"
-        text = "Recovery finished the interrupted update."
+        text = ""
         matches_text = {
-            "replace": " The new animation-group TXT and matching Character Tools data are installed.",
-            "rebuild": " Character Tools data now matches the animation-group TXT in SFM. The TXT itself was not "
-                       "replaced."}.get(facts.get("kind"), " " + STATUS_MATCH)
+            "replace": " Your new animation-group data is installed.",
+            "rebuild": " Character Tools data now matches SFM's TXT. The TXT itself was not replaced."}.get(
+                facts.get("kind"), " " + STATUS_MATCH)
         tail = "" if facts.get("kind") == "rebuild" else saved if path else (
             "\n\nA backup of your previous animation-group TXT couldn't be confirmed in the Backups folder.")
     elif settled:
         moved = "ROLLED_BACK" in settled
         heading = "Previous installation " + ("restored" if moved else "kept")
-        text = ("The interrupted update was not completed. The animation-group TXT and Character Tools data from before "
-                "it were restored." if moved else
-                "The interrupted update had not replaced anything. The animation-group TXT and Character Tools data from "
-                "before it are still in place.")
+        text = "The update was not completed." if moved else "No files were replaced."
         matches_text = ""
         tail = "\n\nA verified backup of that TXT is also in the Backups folder.\n%s" % path if path else ""
     else:
@@ -398,7 +410,7 @@ def recovery_report(res, st, facts):
     text += matches_text if matches else (" Character Tools data doesn't match the animation-group TXT in SFM. Choose "
                                           "Update Using SFM's TXT to fix this.")
     good = matches and not heading.endswith("uncertain")
-    return ("success" if good and settled else "info" if good else "warning"), heading, text + tail
+    return ("success" if good and settled else "info" if good else "warning"), heading, (text + tail).strip()
 
 
 def evidence(res):
@@ -428,11 +440,13 @@ class InstallRequest(object):
 
 # ---------------------------------------------------------------- the application
 class App(object):
-    """The view and its controller. Construction arguments other than `root` exist for the
-    qualification harness; the shipping entry point (main) passes none of them."""
+    """The view and its controller. `installations` are the detected SFM folders and `requested` is the folder the
+    program was started for. The other construction arguments exist for the qualification harness; the shipping entry
+    point (main) passes none of them."""
 
     def __init__(self, root, installations=None, worker_argv=None, memory_limit=None, env=None, pick_file=None,
-                 pick_folder=None, confirm_close=None, open_folder=None, process_status=None, clock=None):
+                 pick_folder=None, confirm_close=None, open_folder=None, process_status=None, clock=None,
+                 requested=None):
         self.root = root
         self.worker_argv = worker_argv
         self.memory_limit = memory_limit
@@ -457,6 +471,9 @@ class App(object):
                                    # recheck (status after an install or recovery) | discard
         self.prepared = None       # the result of the last successful preparation
         self.recovery_needed = False
+        self.refused = False       # the selected folder has not been found usable (yet)
+        self.binding = None        # exactly what was admitted for a recovery while the TXT is missing
+        self.looking = None        # the running look at such an interrupted update (Background)
         self.screen = None         # home | busy | checking | confirm | wait | stopped | result | recovery
         self.history = []          # every worker result of this session (App.diagnostics)
         self.closed = False
@@ -468,7 +485,7 @@ class App(object):
         self.placed = None         # the window's size when it was last placed on the screen
         self.status = ("", "")     # the installed-data status: ("ok" | "alert" | "", text)
         self._build()
-        self.set_installations(installations if installations is not None else [])
+        self.set_installations(installations if installations is not None else [], requested)
 
     # ------------------------------------------------------------ layout
     def px(self, n):
@@ -532,6 +549,10 @@ class App(object):
             self.buttons[key] = b
         self._wrapped(ttk.Label(outer, text=REMINDER, justify="left"), 700, 16).pack(anchor="w", padx=px(8),
                                                                                      pady=(px(12), 0))
+        warning = ttk.Frame(outer)
+        warning.pack(anchor="w", padx=px(8), pady=(px(6), 0))
+        ttk.Label(warning, text=STEAM_WARNING[0], font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Label(warning, text=STEAM_WARNING[1]).pack(side="left", padx=(px(4), 0))
 
         self.panel = ttk.Frame(outer, padding=(0, px(12), 0, 0))
         self.panel.pack(fill="x")
@@ -654,8 +675,8 @@ class App(object):
     # ------------------------------------------------------------ About and diagnostics
     def diagnostics(self):
         """Technical detail for developer troubleshooting (Ctrl+Shift+D copies it); never shown."""
-        return json.dumps({"program": TITLE, "version": VERSION, "cfg": self.cfg, "screen": self.screen,
-                           "results": self.history}, indent=1, sort_keys=True, default=str)
+        return json.dumps({"program": TITLE, "version": VERSION, "cfg": self.cfg, "folder": self.inst_var.get(),
+                           "screen": self.screen, "results": self.history}, indent=1, sort_keys=True, default=str)
 
     def copy_diagnostics(self):
         self.root.clipboard_clear()
@@ -707,8 +728,12 @@ class App(object):
         self.panel_heading = ""
         self.panel_buttons = {}
 
+    def _usable(self):
+        """Whether the three update actions may be used at all, whatever page is shown."""
+        return bool(self.cfg) and not self.refused and not self.recovery_needed
+
     def _enable_actions(self, on):
-        st = "normal" if on and self.cfg else "disabled"
+        st = "normal" if on and self._usable() else "disabled"
         for b in self.buttons.values():
             b.configure(state=st)
         # A pending confirmation or request belongs to one SFM folder: it must be cancelled before another
@@ -776,20 +801,24 @@ class App(object):
         self._message(kind, heading, text)
         for key, label, command in buttons:
             self._button(key, label, command, primary=key != "cancel")
+        if self.cfg and not self._usable():
+            self._button("check", "Check Again", lambda: self.select_installation(self.cfg), primary=True)
         self._enable_actions(True)
 
     def show_recovery(self, text):
         self.screen = "recovery"
         self.recovery_needed = True
-        self._message("recovery", "Recovery needed", text)
+        self._message("recovery", "An update was interrupted", text)
         self._button("recover", "Recover", self.on_recover, primary=True)
         self._enable_actions(False)
 
     # ------------------------------------------------------------ SFM folders
-    def set_installations(self, paths):
+    def set_installations(self, paths, requested=None):
         self.folders = {sfm_folder(p): p for p in paths}
         self.inst_box.configure(values=list(self.folders))
-        if paths:
+        if requested is not None:
+            self.choose_folder(requested)
+        elif paths:
             self.inst_var.set(sfm_folder(paths[0]))
             self.select_installation(paths[0])
         else:
@@ -799,47 +828,124 @@ class App(object):
 
     def on_choose_folder(self):
         folder = self.pick_folder()
-        if not folder:
+        if folder:
+            self.choose_folder(folder)
+
+    def choose_folder(self, folder):
+        """The folder the program was started for or the user picked. It stays the selected one whatever is found
+        there: another folder is used only if the user chooses it."""
+        cfg = choice(folder)
+        if cfg:
+            same = os.path.normcase(cfg)
+            others = [p for p in self.folders.values() if os.path.normcase(p) != same]
+            self.folders = {sfm_folder(p): p for p in [cfg] + others}
+            self.inst_box.configure(values=list(self.folders))
+            self.inst_var.set(sfm_folder(cfg))
+            self.select_installation(cfg)
             return
-        cfg = normalize_choice(folder)
-        if not cfg:
-            self.show_result("warning", "This isn't an SFM folder", "Choose the SourceFilmmaker folder that contains "
-                                                                    "game\\usermod\\cfg.")
-            return
-        self.folders[sfm_folder(cfg)] = cfg
-        self.inst_box.configure(values=list(self.folders))
-        self.inst_var.set(sfm_folder(cfg))
-        self.select_installation(cfg)
+        self._forget()
+        self.cfg = None
+        self.inst_var.set(folder)
+        self.set_status("", "")
+        self.show_result("warning", "This isn't an SFM folder", (folder + "\n\n" if folder else "") + "Choose Change "
+                         "Folder and select the SourceFilmmaker folder that contains game\\usermod\\cfg.")
+
+    def _forget(self):
+        """Nothing is known about the selected folder until it has been looked at."""
+        self.prepared = self.binding = self.looking = None
+        self.recovery_needed = False
+        self.refused = True
 
     def select_installation(self, cfg):
         if not cfg:
             return
+        self._forget()
         self.cfg = cfg
-        self.prepared = None
-        self.recovery_needed = False
         self._start("status", ["status"], None, self._after_status)
+
+    # ------------------------------------------------------------ a folder without its TXT
+    @staticmethod
+    def _txt_missing(st):
+        return "master" in st and st["master"] is None
+
+    def _look(self, then):
+        """`then(answer)` once the interrupted update of a folder without its TXT has been read."""
+        self._disarm()
+        cfg = self.cfg
+        if self.screen != "busy":
+            self.screen = "checking"
+            self.status = ("ok", CHECKING)
+            self._enable_actions(False)
+            self.state_label.configure(text=CHECKING)
+        job = self.looking = Background(lambda stopped: admission.inspect(cfg), admission.Answer(
+            kind="failed", why="not read in time"))
+        limit = self.clock() + VALIDATE_SECONDS
+
+        def poll():
+            if self.closed or self.looking is not job:
+                return
+            if not job.done.is_set() and self.clock() < limit:
+                self.root.after(25, poll)
+                return
+            self.looking = None
+            found = job.value if job.done.is_set() else admission.Answer(kind="failed", why="not read in time")
+            self._record("recovery-check", {"outcome": found.kind or "ADMITTED", "details": {
+                "why": found.why, "binding": found.binding}})
+            then(found)
+        poll()
+
+    def _show_missing(self, found, note):
+        """The page for a folder without its TXT: recovery only, or not usable at all."""
+        if found.binding is not None:
+            self.refused, self.binding = False, found.binding
+            self._offer_recovery(note)
+            return
+        self.refused, self.binding, self.recovery_needed = True, None, False
+        text = {"none": "SFM's animation-group TXT is missing, and there is no interrupted update to recover.",
+                "conflict": "SFM's animation-group TXT is missing. An interrupted update was found, but its records "
+                            "don't match this folder, so Recover isn't available.",
+                "busy": "Another Updater window may be working in this folder. Wait until it has finished."}.get(
+                    found.kind, "SFM's animation-group TXT is missing, and the interrupted update couldn't be read.")
+        if found.kind != "busy" and os.path.isdir(self._backup_folder()):
+            text += "\n\nEarlier copies of your TXT may be in the Backups folder.\n" + self._backup_folder()
+        heading = "This SFM folder can't be used now"
+        if isinstance(note, str):
+            text = note + "\n\n" + text
+        elif note:
+            heading, text = note[1], note[2] + "\n\n" + text
+        self.set_status("", "")
+        self.show_result("warning", heading, text)
+
+    def _offer_recovery(self, note):
+        self.set_status("", "")
+        self.show_recovery((note + "\n\n" if isinstance(note, str) else "") + "Choose Recover to finish it.")
 
     def _after_status(self, res, note=None):
         if res.get("outcome") != "STATUS":
             self.set_status("alert", "This SFM folder couldn't be checked.", COLORS["error"])
             self.show_result("error", *self._text(res))
             return
+        if self._txt_missing(res):
+            self._look(lambda found: self._show_missing(found, note))
+            return
         if res.get("recovery_needed"):
-            self.set_status("alert", "The last update was interrupted.", COLORS["error"])
-            lead = note + ("\n\n" if "\n" in note else " ") if isinstance(note, str) else ""
-            self.show_recovery(lead + "The last update was interrupted. Close Source Filmmaker and the SDK Launcher, "
-                                      "then choose Recover. Recovery starts only when you choose it. Other actions are "
-                                      "unavailable until then.")
+            self.refused, self.binding = False, None
+            self._offer_recovery(note)
             return
         self._show_correspondence(res)
         if note:
             self.show_result(*(note(res) if callable(note) else note))
+        elif self.refused:
+            self.show_result("warning", "This SFM folder can't be used now", "The file may be open in another program.")
         else:
             self.show_home()
 
     def _show_correspondence(self, res):
-        self.recovery_needed = False
-        if (res.get("correspondence") or {}).get("ok"):
+        self.recovery_needed, self.binding = False, None
+        self.refused = "master" in res and "sha256" not in (res["master"] or {})  # A folder without a usable TXT.
+        if self.refused:
+            self.set_status("alert", "SFM's animation-group TXT is missing or can't be read.", COLORS["error"])
+        elif (res.get("correspondence") or {}).get("ok"):
             self.set_status("ok", STATUS_MATCH)
         else:
             self.set_status("alert", "Character Tools data doesn't match the animation-group TXT in SFM. Choose "
@@ -849,12 +955,15 @@ class App(object):
     def _start(self, phase, args, busy_text, then):
         if self.run is not None or self.closed:
             return  # A worker still owns the window. Its result is never overwritten.
+        if self.looking is not None or (phase in ("check", "prepare", "install") and not self._usable()) or \
+                (phase == "recover" and not self.recovery_needed):
+            return  # Not allowed for this folder now, whichever page or callback asks.
         self._disarm()
         self.phase = phase
         if busy_text is None:
             # A quick read-only check: a short line of text, not a flashing progress bar.
             self.screen = "checking"
-            self.status = ("ok", "Checking animation-group data…")
+            self.status = ("ok", CHECKING)
             self._enable_actions(False)
             self.state_label.configure(text=self.status[1])
         else:
@@ -1146,7 +1255,7 @@ class App(object):
             self.show_waiting(request, found)
         else:
             self._record("process-check", {"outcome": found[0], "details": {"why": found[1]}})
-            self.show_unconfirmed(found.blockers, "The update did not start. Nothing was changed.")
+            self.show_unconfirmed(found.blockers, "Nothing was changed.")
             return
         self.timer = self.root.after(int(POLL_SECONDS * 1000), self._check_request, request)
 
@@ -1195,8 +1304,8 @@ class App(object):
 
     def show_checking(self, request):
         self.screen = "wait"
-        self._message("info", "Checking the files for this update", "The update has not started, and nothing has been "
-                      "changed.\n\n" + self._requested(), request=request)
+        self._message("info", "Checking the files for this update", "The update has not started. No changes have been "
+                      "made.\n\n" + self._requested(), request=request)
         self._button("cancel", "Cancel", self.cancel_prepared)
         self._enable_actions(False)
 
@@ -1207,7 +1316,7 @@ class App(object):
             label += " (%s)" % p["official"]["data_version"]
         elif p["workflow"] == "import":
             label += " (%s)" % os.path.basename(p["source"]["path"])
-        return "Requested: %s\nSFM folder: %s" % (label, sfm_folder(self.cfg))
+        return "Requested update — %s\nSFM folder — %s" % (label, sfm_folder(self.cfg))
 
     def show_waiting(self, request, found):
         late = self.clock() >= request.guidance
@@ -1216,13 +1325,9 @@ class App(object):
             return  # Rebuild the page only when it has something new to say.
         request.shown = shown
         names = shown[0]
-        both = " and " in names
-        text = ("%s %s still running. The update has not started, and nothing has been changed.\n\n"
-                "Save your work. Close %s normally. The update will then continue automatically." %
-                (sentence(names), "are" if both else "is", names))
+        text = "The update will continue automatically. No changes have been made."
         if late:
-            text += ("\n\nIf you've already closed %s, %s may need more time to finish closing." %
-                     (("them", "they") if both else ("it", "it")))
+            text += "\n\nThe application%s may still be closing." % ("s" if " and " in names else "")
         self.screen = "wait"
         self._message("warning", "Waiting for %s to close" % names, text + "\n\n" + self._requested(), request=request)
         self._button("cancel", "Cancel", self.cancel_prepared)
@@ -1232,26 +1337,25 @@ class App(object):
         if request.deadline is None or self.clock() < request.deadline:
             return False
         self.show_stopped("The update stopped waiting",
-                          "It waited five minutes for %s to close. The update did not start. Nothing was changed.\n\n"
-                          "Save your work and close %s normally." % (request.shown[0], request.shown[0]))
+                          "The update did not start. Nothing was changed.\n\nClose %s." % request.shown[0])
         return True
 
     def show_unconfirmed(self, blockers, effect):
         """Windows gave no usable answer. That is never presented as an open program."""
-        text = "Windows couldn't confirm whether Source Filmmaker and the SDK Launcher are closed. " + effect
+        text = "Windows couldn't confirm that SFM and the SDK Launcher are closed. The update has stopped. " + effect
         if blockers:
             names = running(blockers)
             text += "\n\nThe incomplete check did show that %s %s running." % (
                 names, "are" if " and " in names else "is")
-        self.show_stopped("Couldn't check Source Filmmaker", text + "\n\nSave your work and close both normally.",
+        self.show_stopped("Couldn't check SFM", text + "\n\nClose both.",
                           details=True)
 
     def show_stopped(self, heading, text, details=False):
         """The request has ended. Only a new, explicit choice requests the installation again."""
         replace = bool(self.prepared.get("consent_required"))
         label = "Replace Groups" if replace else "Try Again"
-        text += (" Then choose Replace Groups to replace SFM's animation-group TXT. Your current TXT is saved in the "
-                 "Backups folder first." if replace else " Then choose Try Again to request the update again.")
+        text += (" Then choose Replace Groups to replace SFM's TXT. Your current TXT is saved in the Backups folder "
+                 "first." if replace else " Then choose Try Again.")
         self.screen = "stopped"
         self._message("warning", heading, text + "\n\n" + self._requested())
         self._button("retry", label, lambda: self.on_install(replace=replace), primary=True)
@@ -1268,11 +1372,12 @@ class App(object):
         backup = self._backup_note(evidence(res))
         if d.get("status") == "RUNNING":
             names = running(d["blockers"])
-            self.show_stopped("The update was stopped", "%s %s running when the update checked again. %s%s\n\nSave your "
-                              "work and close %s normally." % (sentence(names), "were" if " and " in names else "was",
+            self.show_stopped("The update was stopped", "%s %s running when the update checked again. %s%s\n\nClose %s."
+                              % (sentence(names), "were" if " and " in names else "was",
                                                                effect, backup, names))
         else:
-            self.show_unconfirmed(d.get("blockers") or (), effect + backup)
+            self.show_unconfirmed(d.get("blockers") or (), ("Nothing was changed." if res["outcome"] == "REFUSED" else
+                                                            "It stopped before it replaced anything.") + backup)
 
     def _discard(self, then):
         """Remove the prepared data, then call `then` with what to tell the user if some was left ("")."""
@@ -1308,15 +1413,12 @@ class App(object):
             replaced = backup.get("previous_txt_replaced") is True
             saved = replaced and backup.get("status") == "available"
             if wf == "rebuild":
-                heading = "Character Tools data updated"
-                text = "Character Tools data now matches the animation-group TXT in SFM."
+                text = "Character Tools data now matches SFM's TXT."
             elif wf == "import":
-                heading = "Animation groups updated"
-                text = "Your chosen animation-group TXT and matching Character Tools data are installed."
+                text = "Your new animation-group data is installed."
             else:
                 v = (p.get("official") or {}).get("data_version", "")
-                heading = "Published version %s installed" % v
-                text = ("Published animation-group version %s and matching Character Tools data are installed." % v)
+                text = "Published animation-group version %s is installed." % v
             if saved:
                 text += "\n\n%s\n%s" % (
                     "Your previous animation-group TXT was already saved in the Backups folder." if backup["reused"]
@@ -1329,7 +1431,7 @@ class App(object):
             text += self._restart_note(res)
             buttons = [("open_backup", "Open Backup Folder",
                         lambda: self.open_folder(os.path.join(backup["folder"], backup["name"])))] if saved else []
-            self.show_result("success", heading, text, buttons)
+            self.show_result("success", "Update completed", text, buttons)
         elif o == "NOOP":
             self.prepared = None
             self.set_status("ok", STATUS_MATCH)
@@ -1349,8 +1451,25 @@ class App(object):
 
     # ------------------------------------------------------------ recovery
     def on_recover(self):
-        self._start("recover", ["recover"], "Recovering. Keep Source Filmmaker and the SDK Launcher closed until "
-                                             "this finishes.", self._after_recover)
+        """The user's explicit choice; nothing else starts a recovery. One admitted without a TXT is read again
+        first, and starts only if it is still exactly the one that was shown."""
+        if self.run is not None or self.looking is not None or not self.recovery_needed:
+            return
+        bound = self.binding
+        if bound is None:
+            self._recover()
+            return
+        self.show_busy(RECOVERING)
+        self._look(lambda found: self._recover() if found.binding == bound else self._recovery_changed())
+
+    def _recover(self):
+        self._start("recover", ["recover"], RECOVERING, self._after_recover)
+
+    def _recovery_changed(self):
+        text = "The interrupted update or its folder changed after it was checked. Recovery did not start."
+        page = ("info", "Recovery not started", text)
+        self._start("recheck", ["status"], None, lambda st: self._after_status(
+            st, note=text if st.get("recovery_needed") or self._txt_missing(st) else page))
 
     def _after_recover(self, res):
         o = res.get("outcome")
@@ -1358,12 +1477,12 @@ class App(object):
             d = res["details"]
             if d.get("status") == "RUNNING":
                 names = running(d["blockers"])
-                text = "%s %s still running. Recovery did not start, and nothing was changed. Close %s normally" % (
+                text = "%s %s still running. Recovery did not start. Nothing was changed.\n\nClose %s" % (
                     sentence(names), "are" if " and " in names else "is", names)
             else:
-                text = ("Windows couldn't confirm whether Source Filmmaker and the SDK Launcher are closed. Recovery did "
-                        "not start, and nothing was changed. Close both normally")
-            self.show_recovery(text + ", then choose Recover. Recovery starts only when you choose it.")
+                text = ("Windows couldn't confirm that SFM and the SDK Launcher are closed. Recovery did not start. "
+                        "Nothing was changed.\n\nClose both")
+            self.show_recovery(text + ", then choose Recover.")
             return
         if o in ("OK", "NOTHING_TO_RECOVER"):
             settled = [t.get("txid") for t in res.get("transactions") or () if t.get("outcome") in SETTLED]
@@ -1376,6 +1495,7 @@ class App(object):
     def _show_recovered(self, res, st, facts):
         """The page after a recovery that finished, with the installation as it was found afterwards."""
         if st.get("outcome") != "STATUS":
+            self.refused = True
             self.set_status("alert", "This SFM folder couldn't be checked.", COLORS["error"])
             self.show_result("error", "Recovery result uncertain", "Recovery finished, but this SFM folder couldn't be "
                              "checked afterwards, so its current state isn't known.")
@@ -1388,6 +1508,10 @@ class App(object):
     def on_close(self):
         if self.report is not None:
             self.report[1]()  # Show the finished operation's result now; its backup may be unchecked.
+            return
+        if self.looking is not None:
+            self.looking = None  # Only reading: nothing has been started.
+            self._close()
             return
         run, phase = self.run, self.phase
         if run is not None and not run.done.is_set():
@@ -1437,15 +1561,12 @@ class App(object):
         self.root.destroy()
 
 
-def startup_installations(argv):
-    """Detected SFM folders; `--sfm-folder PATH` (as an SFM menu entry passes its own folder, L-6)
-    puts that folder first when it is an SFM installation. Nothing else is accepted."""
-    found = detect_installations()
+def requested_folder(argv):
+    """The folder named by `--sfm-folder PATH` (as an SFM menu entry passes its own folder, L-6), or None if the
+    option isn't used. "" if it is used wrongly: that is refused, never answered with a detected folder."""
     if len(argv) == 2 and argv[0] == "--sfm-folder":
-        cfg = normalize_choice(argv[1])
-        if cfg:
-            found = [cfg] + [f for f in found if os.path.normcase(f) != os.path.normcase(cfg)]
-    return found
+        return argv[1]
+    return "" if any(a.startswith("--sfm-folder") for a in argv) else None
 
 
 def main():
@@ -1456,5 +1577,5 @@ def main():
         pass
     import sys
     root = tk.Tk()
-    App(root, installations=startup_installations(sys.argv[1:]))
+    App(root, installations=detect_installations(), requested=requested_folder(sys.argv[1:]))
     root.mainloop()
