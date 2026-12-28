@@ -3197,6 +3197,16 @@ EXACT = {
 }
 
 
+REBUILT_BY_RECOVERY = ("Recovery finished the interrupted update. Character Tools data now matches the animation-group TXT "
+                       "in SFM. The TXT itself was not replaced.")
+
+
+def recovered_backup(cfg):
+    """The only backup's location, as the page after a recovery names it."""
+    d = os.path.join(cfg, "sfm_character_tools_backups")
+    return "in the Backups folder.\n" + os.path.join(d, os.listdir(d)[0])
+
+
 def gui_case(nm, cfg, g, v, why, views, extra=None):
     for r in g.results():
         if r["worker"].get("peak_job_memory"):
@@ -3428,9 +3438,9 @@ def group_U():
         if form is None:
             ok, d = final_is(cfg, ("G3", "g3"))
             v = (st["killed"] and v1["screen"] == "recovery" and actions_off(v1) and "choose Recover" in v1["text"]
-                 and v2["heading"] == "Recovered" and actions_on(v2) and ok
+                 and v2["heading"] == "Update completed" and REBUILT_BY_RECOVERY == v2["text"] and actions_on(v2) and ok
                  and g.commands() == ["status", "recover", "status"])
-            why = "interrupted update -> recovery screen (actions unavailable) -> Recover -> 'Recovered'; exact set"
+            why = "interrupted update -> recovery screen (actions unavailable) -> Recover -> 'Update completed'; exact set"
         else:
             v = (st["killed"] and v1["screen"] == "recovery" and v2["screen"] == "recovery"
                  and "Source Filmmaker is still running. Recovery did not start" in v2["text"]
@@ -3455,7 +3465,8 @@ def group_U():
     v2 = g.view()
     ok, d = final_is(cfg, ("G3", "g3"))
     v = (v1["screen"] == "recovery" and "The update stopped unexpectedly" in v1["text"]
-         and "Nothing was installed" not in v1["text"] and "then choose Recover." in v1["text"] and not alive(pid) and v2["heading"] == "Recovered" and ok)
+         and "Nothing was installed" not in v1["text"] and "then choose Recover." in v1["text"] and not alive(pid)
+         and v2["heading"] == "Update completed" and ok)
     R.append(gui_case(nm, cfg, g, v, "worker killed mid-update -> 'The update stopped unexpectedly ... choose "
                                      "Recover' (no success) -> Recover -> exact set", [v1, v2]))
 
@@ -3698,7 +3709,7 @@ def group_U():
     g2.panel("recover")
     v2 = g2.view()
     ok, d = final_is(cfg, ("G3", "g3"))
-    v = declined and stopped and v1["screen"] == "recovery" and v2["heading"] == "Recovered" and ok
+    v = declined and stopped and v1["screen"] == "recovery" and v2["heading"] == "Update completed" and ok
     R.append(gui_case(nm, cfg, g2, v, "Close during an update asks first: declined -> the update keeps running; "
                                       "confirmed -> worker stopped; next start shows recovery; Recover -> exact set",
                       [v1, v2], {"close_texts": list(g.close_texts)}))
@@ -5022,7 +5033,8 @@ def group_Y2():
         v = (st["killed"] and v0["screen"] == v1["screen"] == "recovery" and says in v1["text"] and same and waits
              and "Recovery did not start, and nothing was changed." in v1["text"]
              and "Recovery starts only when you choose it." in v0["text"] and "Recovery starts only" in v1["text"]
-             and v2["heading"] == "Recovered" and final_is(cfg, ("G3", "g3"))[0] and backup_is(cfg, "G1"))
+             and v2["heading"] == "Update completed" and recovered_backup(cfg) in v2["text"]
+             and final_is(cfg, ("G3", "g3"))[0] and backup_is(cfg, "G1"))
         R.append(gui_case(nm, cfg, g, v, "blocked recovery changes nothing and says why; closing SFM does not start it; "
                                          "choosing Recover again completes it", [v0, v1, v2]))
 
@@ -5042,7 +5054,8 @@ def group_Y2():
     v2 = g.view()
     v = (v1["screen"] == "recovery" and "stopped before it could report a result" in v1["text"]
          and "Nothing was" not in v1["text"] and n == ["status", "prepare-import", "install", "status"]
-         and v2["heading"] == "Recovered" and final_is(cfg, ("G3", "g3"))[0] and backup_is(cfg, "G1"))
+         and v2["heading"] == "Update completed" and recovered_backup(cfg) in v2["text"]
+             and final_is(cfg, ("G3", "g3"))[0] and backup_is(cfg, "G1"))
     R.append(gui_case(nm, cfg, g, v, "worker killed while moving files: recovery offered, nothing claimed, nothing "
                                      "repeated; Recover completes it", [v1, v2]))
     nm = "Y11b_ended_after_completion_unreported"
@@ -5287,7 +5300,11 @@ def group_Z2():
             ok = ok and v1["panel_buttons"] == ["recover"] and actions_off(v1)
             g.panel("recover")
             views.append(g.view())
-            ok = ok and views[1]["heading"] == "Recovered"
+            ok = ok and views[1]["heading"] == {
+                "Z5c": "Previous installation kept", "Z5e": "Previous installation restored"}.get(nm[:3], "Update completed")
+            ok = ok and final_is(cfg, ("G1", "g1") if nm[:3] in ("Z5c", "Z5e") else ("G3", "g3"))[0]
+            ok = ok and (views[1]["text"] == REBUILT_BY_RECOVERY if action == "rebuild" else
+                         recovered_backup(cfg) in views[1]["text"])
         else:
             ok = ok and actions_on(v1) and v1["panel_buttons"] == []
         rec = [h["result"] for h in g.app.history if h["step"] == "install"][0]
@@ -5297,6 +5314,48 @@ def group_Z2():
              and (final_is(cfg, ("G3", "g3"))[0] or final_is(cfg, ("G1", "g1"))[0]))
         R.append(gui_case(nm, cfg, g, v, "status read before the page is shown; state, backup and actions agree with the "
                                          "files; nothing repeated on its own", views))
+
+    # Candidate 2: the page after Recover says what became of the interrupted update, from the worker's record of it
+    def recover_page(nm, inject, alter=None, worker=None, during=None):
+        cfg, g = begin(nm, "import", Detector(CLEAR), inject=inject)
+        d = os.path.join(cfg, BACKUP_REL)
+        if alter:
+            alter(cfg, os.path.join(d, os.listdir(d)[0]))
+        g.app.worker_argv = worker or test_worker_argv()
+        if during:
+            g.app.panel_buttons["recover"].invoke()
+            during(g)
+            g.settle()
+        else:
+            g.panel("recover")
+        return cfg, g, g.view()
+    for nm, inject, alter, end, heading, says in (
+            ("Z5k_completed_backup_deleted", {"raise_at": "act_moved_forward_3"}, lambda c, p: wremove(p), "G3",
+             "Update completed", "couldn't be confirmed in the Backups folder"),
+            ("Z5l_completed_backup_altered", {"raise_at": "act_moved_forward_3"}, lambda c, p: wappend(p, b"x"), "G3",
+             "Update completed", "couldn't be confirmed in the Backups folder"),
+            ("Z5m_restored_backup_deleted", {"rename_fail": "5,6"}, lambda c, p: wremove(p), "G1",
+             "Previous installation restored", "from before it were restored."),
+            ("Z5n_conflict_txt_edited", {"raise_at": "act_moved_forward_5"}, lambda c, p: wappend(master_of(c), b"x"),
+             None, "Recovery needed", "Recovery was not completed.")):
+        cfg, g, v1 = recover_page(nm, inject, alter)
+        v = (v1["heading"] == heading and says in v1["text"] and "verified backup" not in v1["text"]
+             and (end is None or final_is(cfg, (end, end.lower()))[0])
+             and (end is not None or ("completed the" not in v1["text"] and v1["kind"] == "recovery")))
+        R.append(gui_case(nm, cfg, g, v, "%s; no backup is claimed that wasn't verified now" % heading, [v1]))
+    nm = "Z5o_recovery_worker_lost_after_completion"
+    marker = os.path.join(WORK, "markers", nm)
+    os.makedirs(os.path.dirname(marker), exist_ok=True)
+
+    def lose(g):
+        g.pump(lambda: os.path.exists(marker), 120)
+        subprocess.run(["taskkill", "/F", "/PID", str(g.app.run.pid)], capture_output=True)
+    cfg, g, v1 = recover_page(nm, {"raise_at": "act_moved_forward_3"},
+                              worker=test_worker_argv(hold="rec_done_forward_5", marker=marker), during=lose)
+    v = (v1["heading"] == "Recovery needed" and "Recovery stopped unexpectedly" in v1["text"]
+         and "Update completed" not in v1["text"] and v1["panel_buttons"] == ["recover"])
+    R.append(gui_case(nm, cfg, g, v, "every file already in place but no verified result: recovery is still needed and the "
+                                     "update is not called completed", [v1]))
 
     nm = "Z5j_longest_pages_fit"
     cfg, g = begin(nm, "import", Detector(EDITOR))

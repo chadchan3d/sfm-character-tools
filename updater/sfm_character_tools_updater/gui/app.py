@@ -21,6 +21,7 @@ No callback and no Close may use, or start anything over, a result that belongs 
 
     python -m sfm_character_tools_updater.gui
 """
+import ctypes
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ import subprocess
 import threading
 import time
 import tkinter as tk
+from ctypes import wintypes as wt
 from tkinter import filedialog, messagebox, ttk
 
 from .. import VERSION, process_gate, supervisor, w32
@@ -40,6 +42,7 @@ TITLE = "SFM Control Group Updater"
 SFM_CFG = os.path.join("steamapps", "common", "SourceFilmmaker", "game", "usermod", "cfg")
 MASTER = "sfm_defaultanimationgroups.txt"
 BACKUP_DIR = "sfm_character_tools_backups"
+BACKUP_NAME = "sfm_defaultanimationgroups_backup_"  # how the names of the Updater's own backups start
 # The amendment's guidance (section 5) with this program's name; always visible.
 REMINDER = ("Save your work. Close Source Filmmaker and the SDK Launcher normally. Keep the Updater open and leave both "
             "closed until the Updater finishes. Steam may still show Running. Do not click Stop in Steam. It may close "
@@ -74,6 +77,8 @@ SUBTLE = "#666666"
 WORKER_OUTCOMES = ("WORKER_MEMORY_LIMIT", "WORKER_FAILED", "WORKER_STOPPED")
 # Install / recovery outcomes after which the installation must be re-examined for unfinished work.
 UNSETTLED = WORKER_OUTCOMES + ("STOPPED", "CONFLICT", "ERROR", "ABANDONED", "ROLLED_BACK", "UNVERIFIED")
+# What recovery reports for an update that it has just settled (backend and recovery.py).
+SETTLED = ("COMPLETE", "ROLLED_BACK", "ABANDONED")
 MESSAGE_KEYS = {v: k for k, v in MESSAGES.items()}
 
 # User-facing (heading, text) for worker outcomes and message keys. Technical detail stays in the
@@ -200,6 +205,33 @@ def sfm_folder(cfg):
     return os.path.normpath(cfg)
 
 
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("size", wt.DWORD), ("monitor", wt.RECT), ("work", wt.RECT), ("flags", wt.DWORD)]
+
+
+def work_area(win):
+    """(left, top, right, bottom) of the part of the screen that a window can use: without the taskbar, on the
+    monitor that `win` is on, in the same pixels as Tk."""
+    try:
+        user32 = ctypes.WinDLL("user32")
+        user32.MonitorFromWindow.restype = wt.HANDLE
+        user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+        user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(_MonitorInfo)]
+        info = _MonitorInfo()
+        info.size = ctypes.sizeof(info)
+        if user32.GetMonitorInfoW(user32.MonitorFromWindow(win.winfo_id(), 2), ctypes.byref(info)):
+            return info.work.left, info.work.top, info.work.right, info.work.bottom
+    except Exception:
+        pass
+    return 0, 0, win.winfo_screenwidth(), win.winfo_screenheight()
+
+
+def frame_size():
+    """(width, height) that Windows adds around the contents of a resizable window."""
+    metric = ctypes.WinDLL("user32").GetSystemMetrics
+    return 2 * (metric(32) + metric(92)), metric(4) + 2 * (metric(33) + metric(92))
+
+
 def center_over(win, parent):
     """Place `win` centered over `parent`."""
     win.update_idletasks()
@@ -302,6 +334,73 @@ def backup_status(backup, stopped):
     return "unchecked" if found is None else "available" if found == backup["sha256"] else "changed"
 
 
+def interrupted_update(cfg, txid, stopped):
+    """Read-only facts about an update that recovery has just settled: {"kind": replace | rebuild, "backup": path},
+    each only if known. The backup is a file in the Backups folder that is, now, exactly the TXT the update set out
+    to replace."""
+    layout = Layout(cfg)
+    with open(os.path.join(layout.txdir(txid), "intent.json"), "rb") as f:
+        intent = json.loads(f.read(MAX_RECORD_BYTES).decode("utf-8"))
+    if intent["txid"] != txid or intent["kind"] not in ("replace", "rebuild"):
+        return {}
+    facts = {"kind": intent["kind"]}
+    if intent["kind"] == "replace":
+        folder, previous = os.path.join(layout.cfg, BACKUP_DIR), intent["old"]["master"]["sha256"]
+        try:
+            names = sorted(os.listdir(folder), reverse=True)
+        except OSError:
+            names = []
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.startswith(BACKUP_NAME) and os.path.isfile(path) and not os.path.islink(path) and \
+                    digest(path, MAX_SOURCE_BYTES, stopped=stopped) == previous:
+                facts["backup"] = path
+                break
+    return facts
+
+
+def recovery_report(res, st, facts):
+    """(kind, heading, text) for a recovery that finished: what the worker verified for the interrupted update, and
+    how the installation was found afterwards (`st`). A usable installation alone never means that the update
+    completed. `facts` comes from interrupted_update."""
+    settled = [t["outcome"] for t in res.get("transactions") or () if t.get("outcome") in SETTLED]
+    matches = res.get("installed_state") == "WORKING" and (st.get("correspondence") or {}).get("ok") is True
+    path = facts.get("backup")
+    saved = "\n\nA verified backup of your previous animation-group TXT is in the Backups folder.\n%s" % path
+    if len(settled) > 1 and "COMPLETE" in settled:
+        heading = "Recovery result uncertain"
+        text = "More than one interrupted update was found, so it isn't known which of them is installed."
+        matches_text = " " + STATUS_MATCH
+        tail = ""
+    elif "COMPLETE" in settled:
+        heading = "Update completed"
+        text = "Recovery finished the interrupted update."
+        matches_text = {
+            "replace": " The new animation-group TXT and matching Character Tools data are installed.",
+            "rebuild": " Character Tools data now matches the animation-group TXT in SFM. The TXT itself was not "
+                       "replaced."}.get(facts.get("kind"), " " + STATUS_MATCH)
+        tail = "" if facts.get("kind") == "rebuild" else saved if path else (
+            "\n\nA backup of your previous animation-group TXT couldn't be confirmed in the Backups folder.")
+    elif settled:
+        moved = "ROLLED_BACK" in settled
+        heading = "Previous installation " + ("restored" if moved else "kept")
+        text = ("The interrupted update was not completed. The animation-group TXT and Character Tools data from before "
+                "it were restored." if moved else
+                "The interrupted update had not replaced anything. The animation-group TXT and Character Tools data from "
+                "before it are still in place.")
+        matches_text = ""
+        tail = "\n\nA verified backup of that TXT is also in the Backups folder.\n%s" % path if path else ""
+    else:
+        heading = "Nothing to recover"
+        text = "No unfinished update was found. Recovery changed nothing."
+        matches_text = " " + STATUS_MATCH
+        tail = ""
+    text += matches_text if matches else (" Character Tools data doesn't match the animation-group TXT in SFM. Choose "
+                                          "Update Using SFM's TXT to fix this.")
+    good = matches and not heading.endswith("uncertain")
+    return ("success" if good and settled else "info" if good else "warning"), heading, text + tail
+
+
 def evidence(res):
     """The backend's own result: also when the supervisor reported the worker's end instead of it."""
     return (res.get("worker") or {}).get("worker_result") or res
@@ -364,62 +463,180 @@ class App(object):
         self.cfg = None
         self.folders = {}          # displayed SFM folder -> its usermod\cfg folder
         self.about = None
+        self.panel_heading = ""
+        self.scale = root.winfo_fpixels("1i") / 96.0  # 1.0 at 100% display scaling, 3.0 at 300%
+        self.placed = None         # the window's size when it was last placed on the screen
         self.status = ("", "")     # the installed-data status: ("ok" | "alert" | "", text)
         self._build()
         self.set_installations(installations if installations is not None else [])
 
     # ------------------------------------------------------------ layout
+    def px(self, n):
+        """A length designed at 100% display scaling (96 pixels per inch), in pixels of this display."""
+        return int(round(n * self.scale))
+
     def _build(self):
+        """The page scrolls when it doesn't fit; its buttons and the bottom row are outside the scrolling
+        part, so that they are always within the window."""
         r = self.root
+        px = self.px
         r.title(TITLE)
-        r.minsize(760, 620)  # the tallest page, with its buttons, fits
         r.protocol("WM_DELETE_WINDOW", self.on_close)
         r.bind("<Control-Shift-D>", lambda e: self.copy_diagnostics())
         style = ttk.Style(r)
-        style.configure("Primary.TButton", font=("Segoe UI", 11, "bold"), padding=(10, 8))
+        style.configure("Primary.TButton", font=("Segoe UI", 11, "bold"), padding=(px(10), px(8)))
         style.configure("Title.TLabel", font=("Segoe UI", 16, "bold"))
         style.configure("Heading.TLabel", font=("Segoe UI", 12, "bold"))
-        outer = ttk.Frame(r, padding=16)
-        outer.pack(fill="both", expand=True)
+        self.outer = ttk.Frame(r, padding=px(16))
+        self.outer.pack(fill="both", expand=True)
+        self.outer.columnconfigure(0, weight=1)
+        self.outer.rowconfigure(0, weight=1)     # the page: gives up height when there isn't enough
+        self.outer.rowconfigure(2, weight=1000)  # the empty space under the buttons: takes the rest
+        self.canvas = tk.Canvas(self.outer, highlightthickness=0, borderwidth=0, takefocus=0, height=1, width=1)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrollbar = ttk.Scrollbar(self.outer, orient="vertical", takefocus=0, command=self._scroll)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set, yscrollincrement=px(20))
+        outer = self.body = ttk.Frame(self.canvas)
+        self.body_item = self.canvas.create_window(0, 0, anchor="nw", window=outer)
+        self.wraps = []            # (label, its widest line at 100%, the margin beside it, columns)
+        self.follow = True         # keep the message in view until the user scrolls
+        self.layout_job = None
+        self.wanted = 0            # the height last requested for the page
         ttk.Label(outer, text=TITLE, style="Title.TLabel").pack(anchor="w")
 
         row = ttk.Frame(outer)
-        row.pack(fill="x", pady=(12, 0))
+        row.pack(fill="x", pady=(px(12), 0))
         ttk.Label(row, text="SFM folder:").pack(side="left")
         self.inst_var = tk.StringVar(master=r)
         self.inst_box = ttk.Combobox(row, textvariable=self.inst_var, state="readonly")
-        self.inst_box.pack(side="left", fill="x", expand=True, padx=8)
+        self.folder_btn = ttk.Button(row, text="Change Folder", command=self.on_choose_folder)
+        self.folder_btn.pack(side="right")
+        self.inst_box.pack(side="left", fill="x", expand=True, padx=px(8))
         self.inst_box.bind("<<ComboboxSelected>>",
                            lambda e: self.select_installation(self.folders.get(self.inst_var.get())))
-        self.folder_btn = ttk.Button(row, text="Change Folder", command=self.on_choose_folder)
-        self.folder_btn.pack(side="left")
         # Prominent only for a genuine mismatch, error or required recovery; empty otherwise.
-        self.alert_label = ttk.Label(outer, text="", wraplength=720, justify="left")
-        self.alert_label.pack(anchor="w", pady=(6, 0))
+        self.alert_label = self._wrapped(ttk.Label(outer, text="", justify="left"), 720)
+        self.alert_label.pack(anchor="w", pady=(px(6), 0))
 
-        grid = ttk.Frame(outer)
-        grid.pack(fill="x", pady=(10, 0))
+        self.grid = grid = ttk.Frame(outer)
+        grid.pack(fill="x", pady=(px(10), 0))
         self.buttons = {}
         for col, (key, label, text) in enumerate(ACTIONS):
             grid.columnconfigure(col, weight=1, uniform="actions")
             b = ttk.Button(grid, text=label, style="Primary.TButton",
                            command={"official": self.on_official, "rebuild": self.on_rebuild,
                                     "import": self.on_import}[key])
-            b.grid(row=0, column=col, sticky="ew", padx=6)
-            ttk.Label(grid, text=text, wraplength=220, justify="left").grid(row=1, column=col, sticky="nw",
-                                                                              padx=8, pady=(6, 0))
+            b.grid(row=0, column=col, sticky="ew", padx=px(6))
+            self._wrapped(ttk.Label(grid, text=text, justify="left"), 220, 16, len(ACTIONS)).grid(
+                row=1, column=col, sticky="nw", padx=px(8), pady=(px(6), 0))
             self.buttons[key] = b
-        ttk.Label(outer, text=REMINDER, wraplength=700, justify="left").pack(anchor="w", padx=8, pady=(12, 0))
+        self._wrapped(ttk.Label(outer, text=REMINDER, justify="left"), 700, 16).pack(anchor="w", padx=px(8),
+                                                                                     pady=(px(12), 0))
 
-        self.panel = ttk.Frame(outer, padding=(0, 12, 0, 0))
-        self.panel.pack(fill="both", expand=True)
+        self.panel = ttk.Frame(outer, padding=(0, px(12), 0, 0))
+        self.panel.pack(fill="x")
+        self.page_buttons = ttk.Frame(self.outer)
 
-        bottom = ttk.Frame(outer)
-        bottom.pack(fill="x", side="bottom", pady=(10, 0))
+        bottom = ttk.Frame(self.outer)
+        bottom.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(px(10), 0))
         ttk.Button(bottom, text="About", command=self.show_about).pack(side="left")
         ttk.Button(bottom, text="Close", command=self.on_close).pack(side="right")
         self.state_label = ttk.Label(bottom, text="", foreground=SUBTLE, font=("Segoe UI", 9))
-        self.state_label.pack(side="left", padx=(12, 0))
+        self.state_label.pack(side="left", padx=(px(12), 0))
+
+        for w in (self.canvas, self.body, self.page_buttons):
+            w.bind("<Configure>", self._layout_soon)
+        r.bind("<MouseWheel>", self._on_wheel)
+        r.bind("<Prior>", lambda e: self._scroll("scroll", -1, "pages"))
+        r.bind("<Next>", lambda e: self._scroll("scroll", 1, "pages"))
+        r.bind("<FocusIn>", self._on_focus)
+        self._layout()
+
+    def _wrapped(self, label, widest, margin=0, columns=1):
+        """`label`, with lines that never get wider than the page."""
+        self.wraps.append((label, widest, margin, columns))
+        self._wrap(self.canvas.winfo_width(), self.wraps[-1:])
+        return label
+
+    def _wrap(self, width, labels):
+        for label, widest, margin, columns in labels:
+            fits = width // columns - self.px(margin) if width > 1 else self.px(widest)
+            line = max(self.px(60), min(self.px(widest), fits))
+            if str(label.cget("wraplength")) != str(line):
+                label.configure(wraplength=line)
+
+    def _layout_soon(self, event=None):
+        if self.layout_job is None and not self.closed:
+            self.layout_job = self.root.after_idle(self._layout)
+
+    def _layout(self):
+        """Fit the window to its page and to the screen. A page that is taller than the window scrolls."""
+        self.layout_job = None
+        if self.closed:
+            return
+        r, px, canvas = self.root, self.px, self.canvas
+        left, top, right, bottom = work_area(r)
+        frame_w, frame_h = frame_size()
+        most_w, most_h = right - left - frame_w, bottom - top - frame_h
+        r.minsize(min(px(760), most_w), min(px(620), most_h))
+        others = self.outer.winfo_reqheight() - canvas.winfo_reqheight()
+        content = self.body.winfo_reqheight()
+        wanted = max(1, min(content, most_h - others))
+        grew, self.wanted = wanted > self.wanted, wanted
+        bar = self.scrollbar.winfo_reqwidth()
+        canvas.configure(height=wanted, width=max(1, min(max(px(728) - bar, self.grid.winfo_reqwidth()),
+                                                         most_w - 2 * px(16) - bar)))
+        if not r.winfo_ismapped():
+            self._wrap(min(px(728), most_w - 2 * px(16)), self.wraps)
+            return
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        canvas.itemconfigure(self.body_item, width=width)
+        canvas.configure(scrollregion=(0, 0, width, max(content, height)))
+        self._wrap(width, self.wraps)
+        # A page that the window is about to grow for doesn't need the scrollbar.
+        if content > height and not (grew and r.winfo_height() < min(content + others, most_h)):
+            self.scrollbar.grid(row=0, column=1, sticky="ns")
+            if self.follow:
+                canvas.yview_moveto(self.panel.winfo_y() / float(content) if self.panel_heading else 0)
+        else:
+            self.scrollbar.grid_remove()
+            canvas.yview_moveto(0)
+        if grew:
+            self._layout_soon()  # once more, with the size that the window then has
+        elif str(r.state()) == "normal":
+            self._keep_on_screen(left, top, right - frame_w, bottom - frame_h)
+
+    def _keep_on_screen(self, left, top, right, bottom):
+        """After the window opened or grew: move it if a part of it would be outside the usable screen."""
+        r = self.root
+        size = (r.winfo_width(), r.winfo_height())
+        if self.placed and size[0] <= self.placed[0] and size[1] <= self.placed[1]:
+            return
+        self.placed = size
+        x, y = r.winfo_x(), r.winfo_y()
+        at = max(left, min(x, right - size[0])), max(top, min(y, bottom - size[1]))
+        if at != (x, y):
+            r.geometry("+%d+%d" % at)
+
+    def _scroll(self, *args):
+        self.follow = False
+        if self.scrollbar.winfo_ismapped():
+            self.canvas.yview(*args)
+
+    def _on_wheel(self, event):
+        if str(event.widget) != str(self.inst_box):  # The folder list uses the wheel itself.
+            self._scroll("scroll", int(-3 * event.delta / 120), "units")
+
+    def _on_focus(self, event):
+        """Keyboard users: a control that receives the focus is scrolled into view."""
+        w, body = event.widget, self.body
+        if not str(w).startswith(str(body) + ".") or not self.scrollbar.winfo_ismapped():
+            return
+        y, high = w.winfo_rooty() - body.winfo_rooty(), self.canvas.winfo_height()
+        first = self.canvas.canvasy(0)
+        if y < first or y + w.winfo_height() > first + high:
+            self.follow = False
+            self.canvas.yview_moveto(max(0, y - self.px(10)) / float(body.winfo_height()))
 
     # ------------------------------------------------------------ installed-data status
     def set_status(self, kind, text, color=None):
@@ -453,16 +670,17 @@ class App(object):
         w.resizable(False, False)
         w.transient(self.root)
         w.protocol("WM_DELETE_WINDOW", self.close_about)
-        f = ttk.Frame(w, padding=16)
+        px = self.px
+        f = ttk.Frame(w, padding=px(16))
         f.pack(fill="both", expand=True)
         ttk.Label(f, text=ABOUT_TITLE, style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(f, text=ABOUT, wraplength=460, justify="left").pack(anchor="w", pady=(8, 12))
+        ttk.Label(f, text=ABOUT, wraplength=px(460), justify="left").pack(anchor="w", pady=(px(8), px(12)))
         for label, value in (("Version:", VERSION), ("Author:", "ChadChan3D")):
             line = ttk.Frame(f)
             line.pack(anchor="w")
             ttk.Label(line, text=label, font=("Segoe UI", 9, "bold")).pack(side="left")
-            ttk.Label(line, text=value).pack(side="left", padx=(4, 0))
-        ttk.Button(f, text="Close", command=self.close_about).pack(side="right", pady=(12, 0))
+            ttk.Label(line, text=value).pack(side="left", padx=(px(4), 0))
+        ttk.Button(f, text="Close", command=self.close_about).pack(side="right", pady=(px(12), 0))
         center_over(w, self.root)
 
     def close_about(self):
@@ -477,8 +695,14 @@ class App(object):
 
     # ------------------------------------------------------------ screens
     def _clear_panel(self):
-        for w in self.panel.winfo_children():
+        for w in self.panel.winfo_children() + self.page_buttons.winfo_children():
             w.destroy()
+        # An emptied frame would keep its old size.
+        self.panel.configure(height=1)
+        self.page_buttons.grid_remove()
+        self.wraps = [x for x in self.wraps if x[0].winfo_exists()]
+        self.follow = True
+        self._layout_soon()
         self.panel_text = ""
         self.panel_heading = ""
         self.panel_buttons = {}
@@ -514,15 +738,17 @@ class App(object):
         if heading:
             ttk.Label(self.panel, text=heading, style="Heading.TLabel", foreground=COLORS[kind]).pack(anchor="w")
         if text:
-            ttk.Label(self.panel, text=text, wraplength=720, justify="left").pack(anchor="w", pady=(4, 10))
+            self._wrapped(ttk.Label(self.panel, text=text, justify="left"), 720).pack(
+                anchor="w", pady=(self.px(4), self.px(10)))
 
     def _button(self, key, text, command, primary=False):
         if "row" not in self.panel_buttons:
-            self.panel_buttons["row"] = ttk.Frame(self.panel)
+            self.panel_buttons["row"] = ttk.Frame(self.page_buttons)
             self.panel_buttons["row"].pack(anchor="w")
+            self.page_buttons.grid(row=1, column=0, columnspan=2, sticky="w")
         b = ttk.Button(self.panel_buttons["row"], text=text, command=command,
                        style="Primary.TButton" if primary else "TButton")
-        b.pack(side="left", padx=(0, 8))
+        b.pack(side="left", padx=(0, self.px(8)))
         self.panel_buttons[key] = b
         return b
 
@@ -538,8 +764,8 @@ class App(object):
         if not (self.screen == "busy" and getattr(self, "panel_heading", None) == text):
             self._message("info", text, "")
             self.panel_kind = "busy"
-            bar = ttk.Progressbar(self.panel, mode="indeterminate", length=420)
-            bar.pack(anchor="w", pady=10)
+            bar = ttk.Progressbar(self.panel, mode="indeterminate", length=self.px(420))
+            bar.pack(anchor="w", pady=self.px(10))
             bar.start(12)
             self.busy_bar = bar
         self.screen = "busy"
@@ -745,15 +971,21 @@ class App(object):
             show()
             return
         backup["status"] = "unchecked"
-        job = Background(lambda stopped: backup_status(backup, stopped), "unchecked")
+
+        def checked(status):
+            backup["status"] = status
+            show()
+        self._read_first(lambda stopped: backup_status(backup, stopped), "unchecked", checked)
+
+    def _read_first(self, work, failed, then):
+        """`then(answer)` once `work(stopped)` has read what a page needs; `failed` if it takes too long."""
+        job = Background(work, failed)
         limit = self.clock() + BACKUP_SECONDS
 
         def finish():
             self.report = None
             job.stop()
-            if job.done.is_set():
-                backup["status"] = job.value
-            show()
+            then(job.value if job.done.is_set() else failed)
 
         def poll():
             if self.closed or self.report != (job, finish):
@@ -1134,15 +1366,23 @@ class App(object):
             self.show_recovery(text + ", then choose Recover. Recovery starts only when you choose it.")
             return
         if o in ("OK", "NOTHING_TO_RECOVER"):
-            note = (("success", "Recovered", "Your animation groups and Character Tools data were restored to a "
-                                             "working state.") if res.get("installed_state") == "WORKING" else
-                    ("warning", "Recovered", "Your previous files were restored. Choose Update Using SFM's TXT to "
-                                             "update Character Tools data."))
-            self._start("recheck", ["status"], None,
-                        lambda st: self._after_status(st, note=note[1] + ". " + note[2]
-                                                      if st.get("recovery_needed") else note))
+            settled = [t.get("txid") for t in res.get("transactions") or () if t.get("outcome") in SETTLED]
+            self._start("recheck", ["status"], None, lambda st: self._read_first(
+                lambda stopped: interrupted_update(self.cfg, settled[0], stopped) if len(settled) == 1 else {}, {},
+                lambda facts: self._show_recovered(res, st, facts)))
         else:
             self._recheck(res, "recover")
+
+    def _show_recovered(self, res, st, facts):
+        """The page after a recovery that finished, with the installation as it was found afterwards."""
+        if st.get("outcome") != "STATUS":
+            self.set_status("alert", "This SFM folder couldn't be checked.", COLORS["error"])
+            self.show_result("error", "Recovery result uncertain", "Recovery finished, but this SFM folder couldn't be "
+                             "checked afterwards, so its current state isn't known.")
+        elif st.get("recovery_needed"):
+            self._after_status(st, note="Recovery finished, but an unfinished update was found afterwards.")
+        else:
+            self._after_status(st, note=recovery_report(res, st, facts))
 
     # ------------------------------------------------------------ closing
     def on_close(self):
