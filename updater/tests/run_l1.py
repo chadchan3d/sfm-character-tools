@@ -4899,8 +4899,8 @@ def group_Y2():
         idle(g, 1)
         one = g.commands().count("install") == 1 and len(det.times) == n and g.view() == v1
         kept = active_set(tree(cfg)) == expected_active("G1", "g1")
-        said = "A backup of your current animation-group TXT was saved in the Backups folder. Your current TXT was not " \
-               "replaced." in v1["text"]
+        said = "A backup of your animation-group TXT was saved in the Backups folder before this update. The Updater " \
+               "did not replace your TXT." in v1["text"]
         g.app.worker_argv = test_worker_argv()
         g.panel("retry")
         v2 = g.view()
@@ -5013,7 +5013,7 @@ def group_Y2():
     g.panel("replace")
     v1 = g.view()
     v = (v1["heading"] == "The update was not completed" and "Nothing was installed." in v1["text"]
-         and "Your current TXT was not replaced." in v1["text"] and "No unfinished update was found." in v1["text"]
+         and "The Updater did not replace your TXT." in v1["text"] and "No unfinished update was found." in v1["text"]
          and backup_is(cfg, "G1") and final_is(cfg, ("G1", "g1"))[0])
     R.append(gui_case(nm, cfg, g, v, "a write failure after the backup: nothing installed, backup named, no unfinished "
                                      "update", [v1]))
@@ -5189,6 +5189,7 @@ def group_Z2():
      untouched) = wait_tools()
     gapp.POLL_SECONDS = 0.02
     SAVED = "animation-group TXT was saved in the Backups folder."
+    KEPT = "A backup of your animation-group TXT was saved in the Backups folder before this update."
 
     # Z4 C1: the record altered while the window waits
     nm = "Z4_record_altered_while_waiting"
@@ -5206,12 +5207,12 @@ def group_Z2():
     MAY = "may already have changed"
     for nm, action, inject, screen, says, never in (
             ("Z5a_exception_after_backup", "import", {"raise_at": "backup_saved"}, "result",
-             ["before it replaced anything", "current " + SAVED, "Your current TXT was not replaced.",
+             ["before it replaced anything", KEPT, "The Updater did not replace your TXT.",
               "No unfinished update was found."], [MAY]),
             ("Z5b_memory_error_after_backup", "import", {"raise_at": "backup_saved:MemoryError"}, "result",
-             ["needed more memory", "before it replaced anything", "current " + SAVED], [MAY]),
+             ["needed more memory", "before it replaced anything", KEPT], [MAY]),
             ("Z5c_journal_refused_after_intent", "import", {"journal_create_error": "5"}, "recovery",
-             ["Nothing was installed.", "current " + SAVED, "Recovery starts only when you choose it."], [MAY]),
+             ["Nothing was installed.", KEPT, "Recovery starts only when you choose it."], [MAY]),
             ("Z5d_new_txt_in_place", "import", {"raise_at": "act_moved_forward_3"}, "recovery",
              [MAY, "previous " + SAVED], ["not replaced", "Nothing was", "No files were"]),
             ("Z5e_rollback_incomplete", "import", {"rename_fail": "5,6"}, "recovery", [MAY, "previous " + SAVED],
@@ -5304,6 +5305,27 @@ def group_Z2():
          v1["text"].replace("was saved first", ""))
     R.append(gui_case(nm, cfg, g, v, "a worker that ended without a result: uncertainty about the files and the backup",
                       [v1]))
+    # C2a: V8a through the window. The TXT is edited after its backup was made.
+    nm = "Z6g_txt_edited_after_backup"
+    marker = os.path.join(WORK, "markers", nm)
+    cfg, g = begin(nm, "import", Detector(CLEAR), settle=False, hold="backup_saved", marker=marker)
+    g.app.panel_buttons["replace"].invoke()
+    g.pump(lambda: os.path.exists(marker), 120)
+    wappend(master_of(cfg), b"\n// newer edit\n")
+    edited = sha_file(master_of(cfg))
+    wbytes(marker + ".go", b"")
+    g.settle()
+    v1 = g.view()
+    rec = [h["result"] for h in g.app.history if h["step"] == "install"][0]
+    b = rec["user_backup"]
+    v = (rec["outcome"] == "ABANDONED" and rec["replacement"] == "not_started" and b["status"] == "available"
+         and sha_file(master_of(cfg)) == edited != SHA["G1"] and backup_is(cfg, "G1") and b["sha256"] == SHA["G1"]
+         and KEPT + " The Updater did not replace your TXT.\n" + os.path.join(b["folder"], b["name"]) in v1["text"]
+         and "current" not in v1["text"].lower() and "No unfinished update was found." in v1["text"]
+         and v1["screen"] == "result" and v1["kind"] == "error" and "open_backup" not in v1["panel_buttons"]
+         and g.commands() == ["status", "prepare-import", "install", "status"])
+    R.append(gui_case(nm, cfg, g, v, "the newer edit is kept; the backup is named as the TXT from before this update, never "
+                                     "as the current one", [v1], {"active": edited, "backup": b["sha256"]}))
     nm = "Z6f_backup_check_is_bounded"
     clock = Clock()
     real, asked = gapp.backup_status, []
@@ -5545,6 +5567,48 @@ def group_Z3():
                 R.append(gui_case(case, cfg, g, v, why, [v1, v2], {"worst": worst}))
     finally:
         gapp.digest = real
+    # C4a: a finished check whose answer is first read after, or just before, the 30 second limit
+    for nm, first, after in (("Z8e_answer_read_after_the_limit", [CLEAR], 30.1),
+                             ("Z8f_answer_read_at_the_limit", [EDITOR, CLEAR], 30.0),
+                             ("Z8g_answer_read_just_before_the_limit", [CLEAR], 29.9)):
+        clock, made = Clock(), []
+        real_bg = gapp.Background
+
+        def background(work, failed, clock=clock, made=made, after=after):
+            """The real check, really finished, before the window's thread can look at it."""
+            job = real_bg(work, failed)
+            if not made:  # the file check; later ones check a backup
+                made.append((job, job.done.wait(60), job.value))
+            return job
+        cfg, g = begin(nm, "import", Detector(*first), clock=clock, settle=False)
+        act0 = active_set(tree(cfg))
+        poll = g.app._poll_check
+
+        def first_look(request, page, limit, clock=clock, poll=poll, after=after, looked=[]):
+            if not looked:
+                looked.append(1)
+                clock.t += after  # the window was busy until now
+            return poll(request, page, limit)
+        g.app._poll_check = first_look
+        gapp.Background = background
+        try:
+            g.app.panel_buttons["replace"].invoke()
+            g.pump(lambda: g.app.screen in ("stopped", "result"), 120)
+            v1 = g.view()
+            idle(g, 0.6)
+        finally:
+            gapp.Background = real_bg
+        answered = made[0][1:] == (True, None)  # finished, and it would have allowed the update
+        if after < 30:
+            v = (answered and v1["heading"] == "Animation groups updated" and g.commands().count("install") == 1
+                 and backup_is(cfg, "G1") and final_is(cfg, ("G3", "g3"))[0])
+            why = "read in time: the same request continues, once"
+        else:
+            v = (answered and v1["heading"] == "Couldn't check the files" and g.app.request is None
+                 and g.app.timer is None and "install" not in g.commands() and untouched(cfg, act0) and g.view() == v1
+                 and v1["panel_labels"] == {"retry": "Replace Groups", "cancel": "Cancel"})
+            why = "a finished, favorable answer read too late is not used: stopped, no worker, backup or transaction"
+        R.append(gui_case(nm, cfg, g, v, why, [v1]))
     nm = "Z8d_check_that_fails_refuses"
     keep = gapp.evidence_changed
 

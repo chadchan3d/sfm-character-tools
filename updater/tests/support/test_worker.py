@@ -23,7 +23,8 @@ Wraps the product worker (sfm_character_tools_updater.worker) and, for this one 
   * records every name lookup and socket connection attempt of the operation (Python audit
     hook) in the result as `network`;
   * (L-4) holds at a named barrier indefinitely (--hold-at NAME), after creating the marker file
-    --hold-marker PATH, so that the GUI qualification can kill or close a worker mid-operation.
+    --hold-marker PATH, so that the GUI qualification can kill or close a worker mid-operation, or
+    let it continue by creating PATH.go.
 
 Process forms (each a snapshot handed to the product's own decision, which must find this worker's
 process in it): clear | real (the product's Windows snapshot) | raise | empty | names:A,B (those
@@ -78,8 +79,8 @@ def barrier(name):
     if name in HOLD.get("names", ()):
         with open(HOLD["marker"], "x", encoding="ascii") as f:
             f.write("%s %d\n" % (name, os.getpid()))
-        while True:
-            time.sleep(1)
+        while not os.path.exists(HOLD["marker"] + ".go"):
+            time.sleep(0.2)
     if name in STOPS:
         sys.stdout.write("BARRIER %s\n" % name)
         sys.stdout.flush()

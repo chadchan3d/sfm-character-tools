@@ -107,3 +107,25 @@ the window just after an update finishes shows its result first. (3) After an up
 says that a backup may exist but was not confirmed. (4) An exception that no code can catch, such as a killed process, still
 loses the backup details; the file itself stays. (5) If the final file check is still reading a prepared file when the
 request is cancelled, Windows may keep that file, and the window then names what was left.
+
+## Stage 2 closure corrections C2a and C4a (offline source and tests only)
+
+Authority: the Owner's Stage 2 Final Closure Corrections authorization, under Astra's Stage 2 Final Correction Acceptance
+Review of `6bf7183e…` (**ACCEPT WITH CONDITIONS**; C1 and C3 closed). Only `gui/app.py` changed in the program.
+
+| Item | Correction | Deciding test |
+|---|---|---|
+| C2a backup attribution | When nothing was replaced, the backup is described as the TXT from before this update, and "The Updater did not replace your TXT" is said separately. The backup is never called the current TXT, because the user may have edited that file since | Z6g: V8a through the window. The newer edit stays, the backup and its location are reported, nothing says that the edit is in the backup |
+| C4a validation limit | The 30 second limit is checked before any answer is used, finished or not | Z8e (read at 30.1 s) and Z8f (30.0 s, after a wait): stopped, no worker, backup or transaction. Z8g (29.9 s): the update continues, once |
+
+| Check | Result |
+|---|---|
+| Groups Z2, Z3, Z4 (window: C1 to C4, C2a, C4a) | PASS, 38/38: 34 earlier cases and 4 new |
+| Groups U, Y, Y2 (window) | PASS, 66/66 |
+| Detector | PASS, 16/16 |
+| Each correction undone in a copy | Both detected (Z5a, Z8e) |
+| `test_production_trust.py` | FAIL, 16/20: output byte-identical to the one at `6bf7183e…` |
+
+The other groups, the Workshop Setup suite and the menu launcher test were not repeated: Astra ruled another complete
+campaign unnecessary, and none of the program files they test changed. Z5, Y7 and Y11c keep their assertions with the new
+wording. The test-only worker can now be released from a hold. No attempt failed in this pass.

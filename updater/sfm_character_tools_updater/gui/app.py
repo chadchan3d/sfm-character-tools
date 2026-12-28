@@ -768,20 +768,23 @@ class App(object):
     @staticmethod
     def _backup_note(facts):
         """What is known about the user's backup ("" if none was made): only a backup verified just now is
-        called saved, and the installed TXT is called unreplaced only when that is known."""
+        called saved, and the installed TXT is called unreplaced only when that is known. The user may have
+        edited the TXT since, so the backup is described by when it was made, never as the current TXT."""
         backup = facts.get("user_backup")
         if not backup:
             return ""
-        done = backup.get("previous_txt_replaced")
-        whose = "current" if done is False and facts.get("replacement") == "not_started" else "previous"
-        text = {"available": "A backup of your %s animation-group TXT %s in the Backups folder." % (
-                    whose, "was already" if backup["reused"] else "was saved"),
-                "missing": "The backup of your %s animation-group TXT is no longer in the Backups folder." % whose,
-                "changed": "The backup of your %s animation-group TXT was changed after it was saved. Don't rely on "
-                           "it." % whose}.get(backup.get("status"),
-                "The backup of your %s animation-group TXT couldn't be checked. Check it before you rely on it." % whose)
-        if whose == "current":
-            text += " Your current TXT was not replaced."
+        kept = backup.get("previous_txt_replaced") is False and facts.get("replacement") == "not_started"
+        whose = "animation-group TXT from before this update" if kept else "previous animation-group TXT"
+        text = {"missing": "The backup of your %s is no longer in the Backups folder." % whose,
+                "changed": "The backup of your %s was changed after it was saved. Don't rely on it." % whose,
+                "available": "A backup of your %s %s in the Backups folder." % (
+                    whose, "was already" if backup["reused"] else "was saved")}.get(
+                        backup.get("status"),
+                        "The backup of your %s couldn't be checked. Check it before you rely on it." % whose)
+        if kept:
+            if backup.get("status") == "available" and not backup["reused"]:
+                text = "A backup of your animation-group TXT was saved in the Backups folder before this update."
+            text += " The Updater did not replace your TXT."
         return "\n\n%s\n%s" % (text, os.path.join(backup["folder"], backup["name"]))
 
     @staticmethod
@@ -932,11 +935,11 @@ class App(object):
         self.timer = None
         if self._expired(request):
             return
+        if self.clock() >= limit:  # Before any answer is used: one that is only read now is too late as well.
+            self.show_stopped("Couldn't check the files", "Checking the files for this update took too long. The "
+                              "update did not start. Nothing was changed.\n\nCheck that the files can be opened.")
+            return
         if not request.check.done.is_set():
-            if self.clock() >= limit:
-                self.show_stopped("Couldn't check the files", "Checking the files for this update took too long. The "
-                                  "update did not start. Nothing was changed.\n\nCheck that the files can be opened.")
-                return
             if page is not None and self.clock() >= page:
                 page = None
                 self.show_checking(request)
