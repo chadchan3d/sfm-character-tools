@@ -5,7 +5,7 @@ process inside a Windows Job Object.
 - The worker is created suspended, assigned to the job, and only then resumed, so no worker code
   runs outside the limits. If the assignment fails, the worker is terminated and nothing runs.
 - Job-wide committed-memory ceiling (JOB_OBJECT_LIMIT_JOB_MEMORY, MEMORY_LIMIT bytes) covering the
-  worker and its children (the tasklist process query).
+  worker and any process it starts.
 - JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: closing the job handle, including the GUI process exiting or
   being killed, terminates every process in the job. No worker outlives its GUI.
 - JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: no error dialog can keep a dead worker alive.

@@ -10,23 +10,36 @@ operation runs the unchanged backend worker command in a bounded worker process
 (supervisor.WorkerRun); the GUI never touches installed files itself and never reports success unless
 the worker's result confirms the verified installed state.
 
+Waiting (Installation Process Detection and Waiting Amendment, revision 2): once the user has
+authorized an installation, one InstallRequest may wait, visibly and for at most five minutes, for
+Source Filmmaker and the SDK Launcher to close. The window then only reads: the shared process
+detector, and the files the request is bound to. It hands the request to the worker at most once, and
+the worker repeats every check itself.
+
     python -m sfm_character_tools_updater.gui
 """
+import hashlib
 import json
 import os
 import re
 import subprocess
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from .. import VERSION, supervisor
+from .. import VERSION, process_gate, supervisor, w32
+from ..layout import Layout
 from ..messages import MESSAGES
+from ..official import RELEASE_LOG
 
 TITLE = "SFM Control Group Updater"
 SFM_CFG = os.path.join("steamapps", "common", "SourceFilmmaker", "game", "usermod", "cfg")
 MASTER = "sfm_defaultanimationgroups.txt"
 BACKUP_DIR = "sfm_character_tools_backups"
-REMINDER = "Close SFM before updating its animation-group TXT or Character Tools data."
+# The amendment's guidance (section 5) with this program's name; always visible.
+REMINDER = ("Save your work. Close Source Filmmaker and the SDK Launcher normally. Keep the Updater open and leave both "
+            "closed until the Updater finishes. Steam may still show Running. Do not click Stop in Steam. It may close "
+            "the Updater too.")
 FOLDER_PICKER_TITLE = "Select your SourceFilmmaker folder"
 STATUS_MATCH = "Installed animation-group TXT and Character Tools data match."
 UPDATING = "Updating Character Tools data…"
@@ -42,11 +55,17 @@ ACTIONS = (
      "Build Character Tools data from the animation-group TXT already in your SFM folder."),
     ("import", "Choose Another TXT File", "Select a different animation-group TXT to use in SFM."),
 )
+# One armed wait: amendment section 4, engineering defaults.
+POLL_SECONDS = 0.75      # between process checks
+CLEAR_SAMPLES = 2        # consecutive CLEAR results needed after a blocker was seen
+GUIDANCE_SECONDS = 10    # then explain that a closed program may still be finishing
+WAIT_SECONDS = 300       # from entering the wait; never extended
+NAMES = {process_gate.EDITOR: "Source Filmmaker", process_gate.LAUNCHER: "the SDK Launcher"}
 COLORS = {"success": "#1b6e20", "info": "#1f4e8c", "warning": "#8a5a00", "error": "#a11818", "recovery": "#a11818"}
 SUBTLE = "#666666"
 WORKER_OUTCOMES = ("WORKER_MEMORY_LIMIT", "WORKER_FAILED", "WORKER_STOPPED")
 # Install / recovery outcomes after which the installation must be re-examined for unfinished work.
-UNSETTLED = WORKER_OUTCOMES + ("STOPPED", "CONFLICT", "ERROR")
+UNSETTLED = WORKER_OUTCOMES + ("STOPPED", "CONFLICT", "ERROR", "ABANDONED", "ROLLED_BACK")
 MESSAGE_KEYS = {v: k for k, v in MESSAGES.items()}
 
 # User-facing (heading, text) for worker outcomes and message keys. Technical detail stays in the
@@ -82,6 +101,9 @@ TEXT = {
                                                  "changed."),
     "RELEASE_RECORD_BUSY": ("Another window is busy", "Another updater window is using this SFM folder. Close it, "
                                                       "then try again."),
+    "RELEASE_RECORD_CHANGED": ("Published version needs checking again", "The record of published versions in this SFM "
+                               "folder changed after this version was checked. Nothing was changed. Choose Get "
+                               "Published Version again."),
     "UNVERIFIED": ("The update couldn't be verified", "The update finished, but the result couldn't be verified. "
                                                       "Choose Update Using SFM's TXT before using Character Tools."),
     # Get Published Version
@@ -180,13 +202,77 @@ def center_over(win, parent):
     win.geometry("+%d+%d" % (max(x, 0), max(y, 0)))
 
 
+# ---------------------------------------------------------------- the pending installation request
+def running(blockers):
+    """Name only what was detected, once each: 'Source Filmmaker', 'the SDK Launcher' or both."""
+    found = {b[0] for b in blockers}
+    return " and ".join(NAMES[n] for n in process_gate.BLOCKERS if n in found)
+
+
+def sentence(text):
+    return text[:1].upper() + text[1:]
+
+
+def digest(path):
+    """SHA-256 of a file as it is now; None if it cannot be read."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+class InstallRequest(object):
+    """One explicitly authorized installation, bound to the preparation the user reviewed. Held in
+    memory only and used at most once.
+
+    `deadline` is set when the first blocker is seen; until then a CLEAR result may proceed at once."""
+
+    def __init__(self, cfg, prepared, replace):
+        self.cfg, self.prepared, self.replace = cfg, prepared, replace
+        self.reviewed = json.dumps(prepared, sort_keys=True)
+        self.deadline = self.guidance = self.shown = None
+        self.clear = 0
+
+    def changed(self, app):
+        """None while everything the request rests on is still what was reviewed, else the message key.
+        Read-only. The worker repeats these checks, and more, before it changes anything."""
+        p = self.prepared
+        if app.cfg != self.cfg or app.prepared is not p or json.dumps(p, sort_keys=True) != self.reviewed or (
+                p["consent_required"] and not self.replace):
+            return "PREPARE_AGAIN"
+        layout = Layout(self.cfg)
+        for name, path in (("cfg", layout.cfg), ("auth", layout.auth)):
+            now = (w32.path_identity(path, True) or {}).get("file_id")
+            if now is None or now != p["destination"]["folders"][name]:
+                return "PREPARE_AGAIN"
+        if digest(layout.master) != p["confirm_sha"]:
+            return "DESTINATION_CHANGED" if p["kind"] == "replace" else "PREPARE_AGAIN"
+        if p["workflow"] == "import" and digest(p["source"]["path"]) != p["source"]["sha256"]:
+            return "SOURCE_CHANGED"
+        c = p["candidate"]
+        staged = [(c["sidecar"], c["sidecar_sha256"]), ("manifest.json", c["manifest_sha256"])]
+        if p["workflow"] != "rebuild":
+            staged.append(("master.txt", p["source"]["sha256"]))
+        folder = layout.prepdir(p["prepid"])
+        if any(digest(os.path.join(folder, name)) != sha for name, sha in staged):
+            return "PREPARE_AGAIN"
+        if p["workflow"] == "official" and \
+                digest(os.path.join(layout.upd, RELEASE_LOG)) != p["official"]["release_record_sha256"]:
+            return "RELEASE_RECORD_CHANGED"
+        return None
+
+
 # ---------------------------------------------------------------- the application
 class App(object):
     """The view and its controller. Construction arguments other than `root` exist for the
     qualification harness; the shipping entry point (main) passes none of them."""
 
     def __init__(self, root, installations=None, worker_argv=None, memory_limit=None, env=None, pick_file=None,
-                 pick_folder=None, confirm_close=None, open_folder=None):
+                 pick_folder=None, confirm_close=None, open_folder=None, process_status=None, clock=None):
         self.root = root
         self.worker_argv = worker_argv
         self.memory_limit = memory_limit
@@ -200,11 +286,15 @@ class App(object):
         self.confirm_close = confirm_close or (lambda text: messagebox.askyesno(TITLE, text, parent=root,
                                                                                 icon="warning"))
         self.open_folder = open_folder or (lambda path: subprocess.Popen(["explorer", "/select," + path]))
+        self.process_status = process_status or process_gate.process_status
+        self.clock = clock or time.monotonic
+        self.request = None        # the one armed InstallRequest; every other page or operation ends it
+        self.timer = None          # its next process check
         self.run = None            # the active WorkerRun
         self.phase = None          # what the active worker does: status | check | prepare | install | recover | discard
         self.prepared = None       # the result of the last successful preparation
         self.recovery_needed = False
-        self.screen = None         # home | busy | checking | confirm | wait | result | recovery
+        self.screen = None         # home | busy | checking | confirm | wait | stopped | result | recovery
         self.history = []          # every worker result of this session (App.diagnostics)
         self.closed = False
         self.cfg = None
@@ -218,7 +308,7 @@ class App(object):
     def _build(self):
         r = self.root
         r.title(TITLE)
-        r.minsize(760, 500)
+        r.minsize(760, 620)  # the tallest page, with its buttons, fits
         r.protocol("WM_DELETE_WINDOW", self.on_close)
         r.bind("<Control-Shift-D>", lambda e: self.copy_diagnostics())
         style = ttk.Style(r)
@@ -255,7 +345,7 @@ class App(object):
             ttk.Label(grid, text=text, wraplength=220, justify="left").grid(row=1, column=col, sticky="nw",
                                                                               padx=8, pady=(6, 0))
             self.buttons[key] = b
-        ttk.Label(outer, text=REMINDER).pack(anchor="w", padx=8, pady=(12, 0))
+        ttk.Label(outer, text=REMINDER, wraplength=700, justify="left").pack(anchor="w", padx=8, pady=(12, 0))
 
         self.panel = ttk.Frame(outer, padding=(0, 12, 0, 0))
         self.panel.pack(fill="both", expand=True)
@@ -333,12 +423,24 @@ class App(object):
         st = "normal" if on and self.cfg else "disabled"
         for b in self.buttons.values():
             b.configure(state=st)
-        busy = self.screen in ("busy", "checking")
+        # A pending confirmation or request belongs to one SFM folder: it must be cancelled before another
+        # folder can be chosen.
+        pending = self.screen in ("confirm", "wait", "stopped")
+        busy = pending or self.screen in ("busy", "checking")
         self.inst_box.configure(state="disabled" if busy else "readonly")
         self.folder_btn.configure(state="disabled" if busy else "normal")
-        self._show_status(hidden=busy or self.screen in ("confirm", "wait"))
+        self._show_status(hidden=busy)
 
-    def _message(self, kind, heading, text):
+    def _disarm(self):
+        """End the armed request, if any: its timer is cancelled and its callbacks mean nothing."""
+        self.request = None
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+
+    def _message(self, kind, heading, text, request=None):
+        if request is None or request is not self.request:
+            self._disarm()  # Only the request's own waiting page keeps it armed.
         self._clear_panel()
         self.panel_kind = kind
         self.panel_heading = heading
@@ -433,8 +535,9 @@ class App(object):
         if res.get("recovery_needed"):
             self.set_status("alert", "The last update was interrupted.", COLORS["error"])
             lead = (note + " ") if isinstance(note, str) else ""
-            self.show_recovery(lead + "The last update was interrupted. Close SFM, then choose Recover. Other "
-                                      "actions are unavailable until it is recovered.")
+            self.show_recovery(lead + "The last update was interrupted. Close Source Filmmaker and the SDK Launcher, "
+                                      "then choose Recover. Recovery starts only when you choose it. Other actions are "
+                                      "unavailable until then.")
             return
         self.recovery_needed = False
         if (res.get("correspondence") or {}).get("ok"):
@@ -443,12 +546,13 @@ class App(object):
             self.set_status("alert", "Character Tools data doesn't match the animation-group TXT in SFM. Choose "
                                      "Update Using SFM's TXT to fix this.")
         if note:
-            self.show_result(*note)
+            self.show_result(*(note(res) if callable(note) else note))
         else:
             self.show_home()
 
     # ------------------------------------------------------------ worker
     def _start(self, phase, args, busy_text, then):
+        self._disarm()
         self.phase = phase
         if busy_text is None:
             # A quick read-only check: a short line of text, not a flashing progress bar.
@@ -486,14 +590,43 @@ class App(object):
         if res["outcome"] in WORKER_OUTCOMES and phase in ("install", "recover"):
             # The worker ended without a verified result while it may have been changing files:
             # never report success; look at the installation again.
-            self._recheck(res)
+            self._recheck(res, phase)
             return
         then(res)
 
-    def _recheck(self, res):
-        heading, text = self._text(res)
+    def _recheck(self, res, phase="install"):
+        """After an operation that ended without its verified result: say what happened, then look at the
+        installation again, because the previous operation may have left unfinished work."""
+        self.prepared = None
+        name = "Recovery" if phase == "recover" else "The update"
+        if res["outcome"] in WORKER_OUTCOMES:
+            # The worker reported nothing, so nothing is claimed about the files.
+            heading = TEXT[res["outcome"]][0].replace("The update", name)
+            text = ("It needed more memory than this program allows, so it stopped before it could report a result."
+                    if res["outcome"] == "WORKER_MEMORY_LIMIT" else "It stopped before it could report a result.")
+        else:
+            heading = name + " was not completed"
+            text = MESSAGES["RESTORED"] if res["outcome"] == "ROLLED_BACK" else res.get("message") or MESSAGES["ERROR"]
+        backup = self._backup_note(res)
+
+        def settled(st):
+            state = "No unfinished update was found."
+            if (st.get("correspondence") or {}).get("ok"):
+                state += " " + STATUS_MATCH
+            return "error", heading, text + "\n\n" + state + backup
         self._start("status", ["status"], None, lambda st: self._after_status(
-            st, note=heading + ". " + text if st.get("recovery_needed") else ("error", heading, text)))
+            st, note=heading + ". " + text + backup.replace("\n\n", " ") if st.get("recovery_needed") else settled))
+
+    @staticmethod
+    def _backup_note(res):
+        """What happened to the user's backup in an attempt that replaced nothing ("" if none was made)."""
+        backup = res.get("user_backup") or {}
+        if not backup or backup.get("previous_txt_replaced"):
+            return ""
+        return "\n\n%s Your current TXT was not replaced.\n%s" % (
+            "A backup of your current animation-group TXT was already in the Backups folder." if backup["reused"] else
+            "A backup of your current animation-group TXT was saved in the Backups folder.",
+            os.path.join(backup["folder"], backup["name"]))
 
     @staticmethod
     def _key(res):
@@ -521,7 +654,8 @@ class App(object):
             self.screen = "confirm"
             self._message("info", "Published version available",
                           "A published animation-group TXT and matching Character Tools data are available to "
-                          "install." + note)
+                          "install. If your current animation-group TXT is replaced, it is saved in the Backups folder "
+                          "first." + note)
             self._button("download", "Download and Install", lambda: self._start(
                 "prepare", ["download-official", "--release-tag", offer["release_tag"], "--descriptor-sha",
                             offer["descriptor_sha256"]], "Downloading the published version…",
@@ -563,10 +697,8 @@ class App(object):
         self.prepared = res
         if res.get("consent_required"):
             self.show_replace_confirmation()
-        elif (res.get("process_status") or ["UNKNOWN"])[0] == "CLEAR":
-            self.on_install()
         else:
-            self.show_wait_for_sfm()
+            self.on_install()
 
     def _backup_folder(self):
         return os.path.join(self.cfg, BACKUP_DIR)
@@ -589,34 +721,147 @@ class App(object):
         self._button("cancel", "Cancel", self.cancel_prepared)
         self._enable_actions(False)
 
-    def show_wait_for_sfm(self, replace=False):
+    def on_install(self, replace=False):
+        """The user's authorization of one installation. It ends in one handoff to the worker or in an
+        explicit stop, and never arms itself again.
+
+        The request lives on the window's thread, so a cancellation, a close and the handoff cannot
+        overlap. Until the handoff nothing is locked, backed up, recorded or installed."""
+        p = self.prepared
+        if not p or self.run is not None or self.request is not None or (p.get("consent_required") and not replace):
+            return
+        self.request = InstallRequest(self.cfg, p, replace)
+        self._check_request(self.request)
+
+    def _check_request(self, request):
+        if self.closed or self.request is not request:
+            return  # A callback of a request that has ended.
+        self.timer = None
+        if self._expired(request):
+            return
+        found = self.process_status()
+        if self.request is not request or self._expired(request):
+            return  # An answer that arrives too late is not used, whatever it says.
+        if found[0] == "CLEAR":
+            request.clear += 1
+            if request.deadline is None or request.clear >= CLEAR_SAMPLES:
+                self._dispatch(request)
+                return
+        elif found[0] == "RUNNING":
+            request.clear = 0
+            if request.deadline is None:
+                request.deadline = self.clock() + WAIT_SECONDS
+                request.guidance = self.clock() + GUIDANCE_SECONDS
+            self.show_waiting(request, found)
+        else:
+            self._record("process-check", {"outcome": found[0], "details": {"why": found[1]}})
+            self.show_unconfirmed(found.blockers, "The update did not start. Nothing was changed.")
+            return
+        self.timer = self.root.after(int(POLL_SECONDS * 1000), self._check_request, request)
+
+    def _dispatch(self, request):
+        """The single handoff: the reviewed evidence is checked again, then the worker decides."""
+        changed = request.changed(self)
+        if self._expired(request):
+            return
+        self._disarm()  # Used up before anything else happens.
+        if changed:
+            self._discard(lambda left: self.show_result("warning", TEXT[changed][0], TEXT[changed][1] + left))
+            return
+        p = request.prepared
+        args = ["install", "--prepared", p["prepid"], "--confirm-sha", p["confirm_sha"]]
+        if p["consent_required"]:
+            args.append("--accept-replacement")
+        self._start("install", args, UPDATING, lambda res: self._after_install(res, request.replace))
+
+    def _requested(self):
+        p = self.prepared
+        label = {k: name for k, name, text in ACTIONS}[p["workflow"]]
+        if p["workflow"] == "official":
+            label += " (%s)" % p["official"]["data_version"]
+        elif p["workflow"] == "import":
+            label += " (%s)" % os.path.basename(p["source"]["path"])
+        return "Requested: %s\nSFM folder: %s" % (label, sfm_folder(self.cfg))
+
+    def show_waiting(self, request, found):
+        late = self.clock() >= request.guidance
+        shown = (running(found.blockers), late)
+        if shown == request.shown:
+            return  # Rebuild the page only when it has something new to say.
+        request.shown = shown
+        names = shown[0]
+        both = " and " in names
+        text = ("%s %s still running. The update has not started, and nothing has been changed.\n\n"
+                "Save your work. Close %s normally. The update will then continue automatically." %
+                (sentence(names), "are" if both else "is", names))
+        if late:
+            text += ("\n\nIf you've already closed %s, %s may need more time to finish closing." %
+                     (("them", "they") if both else ("it", "it")))
         self.screen = "wait"
-        label = "Replace Groups" if replace else "Finish Update"
-        self._message("warning", "Close SFM to finish",
-                      "SFM appears to be open. Save your work, close SFM, then choose %s. Nothing has been changed "
-                      "yet." % label)
-        self._button("finish", label, lambda: self.on_install(replace=replace), primary=True)
+        self._message("warning", "Waiting for %s to close" % names, text + "\n\n" + self._requested(), request=request)
         self._button("cancel", "Cancel", self.cancel_prepared)
         self._enable_actions(False)
 
-    def cancel_prepared(self):
-        p, self.prepared = self.prepared, None
-        if p and p.get("prepid"):
-            self._start("discard", ["discard-prepared", "--prepared", p["prepid"]], "Cancelling…",
-                        lambda res: self.show_result("info", "Nothing was changed", ""))
-        else:
-            self.show_result("info", "Nothing was changed", "")
+    def _expired(self, request):
+        if request.deadline is None or self.clock() < request.deadline:
+            return False
+        self.show_stopped("The update stopped waiting",
+                          "It waited five minutes for %s to close. The update did not start. Nothing was changed.\n\n"
+                          "Save your work and close %s normally." % (request.shown[0], request.shown[0]))
+        return True
 
-    def on_install(self, replace=False):
-        p = self.prepared
+    def show_unconfirmed(self, blockers, effect):
+        """Windows gave no usable answer. That is never presented as an open program."""
+        text = "Windows couldn't confirm whether Source Filmmaker and the SDK Launcher are closed. " + effect
+        if blockers:
+            names = running(blockers)
+            text += "\n\nThe incomplete check did show that %s %s running." % (
+                names, "are" if " and " in names else "is")
+        self.show_stopped("Couldn't check Source Filmmaker", text + "\n\nSave your work and close both normally.",
+                          details=True)
+
+    def show_stopped(self, heading, text, details=False):
+        """The request has ended. Only a new, explicit choice requests the installation again."""
+        replace = bool(self.prepared.get("consent_required"))
+        label = "Replace Groups" if replace else "Try Again"
+        text += (" Then choose Replace Groups to replace SFM's animation-group TXT. Your current TXT is saved in the "
+                 "Backups folder first." if replace else " Then choose Try Again to request the update again.")
+        self.screen = "stopped"
+        self._message("warning", heading, text + "\n\n" + self._requested())
+        self._button("retry", label, lambda: self.on_install(replace=replace), primary=True)
+        if details:
+            self._button("details", "Copy Details", self.copy_diagnostics)
+        self._button("cancel", "Cancel", self.cancel_prepared)
+        self._enable_actions(False)
+
+    def _show_refused(self, res):
+        """The worker's own process check refused. Nothing was replaced; a backup may already exist."""
+        d = res["details"]
+        effect = ("The update did not start. Nothing was changed." if res["outcome"] == "REFUSED" else
+                  "The update stopped before it replaced anything.")
+        backup = self._backup_note(res)
+        if d.get("status") == "RUNNING":
+            names = running(d["blockers"])
+            self.show_stopped("The update was stopped", "%s %s running when the update checked again. %s%s\n\nSave your "
+                              "work and close %s normally." % (sentence(names), "were" if " and " in names else "was",
+                                                               effect, backup, names))
+        else:
+            self.show_unconfirmed(d.get("blockers") or (), effect + backup)
+
+    def _discard(self, then):
+        """Remove the prepared data, then call `then` with what to tell the user if some was left ("")."""
+        p, self.prepared = self.prepared, None
         if not p:
+            then("")
             return
-        args = ["install", "--prepared", p["prepid"], "--confirm-sha", p["confirm_sha"]]
-        if p.get("consent_required"):
-            if not replace:
-                return
-            args += ["--accept-replacement", "--backup-txt"]
-        self._start("install", args, UPDATING, lambda res: self._after_install(res, replace))
+        left = ("\n\nTemporary files prepared for this update couldn't be removed. SFM doesn't use them.\n%s" %
+                Layout(self.cfg).prepdir(p["prepid"]))
+        self._start("discard", ["discard-prepared", "--prepared", p["prepid"]], "Cancelling…",
+                    lambda res: then("" if res.get("outcome") == "DISCARDED" else left))
+
+    def cancel_prepared(self):
+        self._disarm()
+        self._discard(lambda left: self.show_result("info", "Nothing was changed", "The update was cancelled." + left))
 
     def _after_install(self, res, replace=False):
         o = res.get("outcome")
@@ -638,10 +883,13 @@ class App(object):
                 heading = "Published version %s installed" % v
                 text = ("Published animation-group version %s and matching Character Tools data are installed." % v)
             if saved:
-                text += "\n\nYour previous animation-group TXT was saved in the Backups folder.\n%s" % os.path.join(
-                    backup["folder"], backup["name"])
-            if res.get("restart_required"):
-                text += "\n\nSFM was opened during the update. Close and reopen SFM before using Character Tools."
+                text += "\n\n%s\n%s" % (
+                    "Your previous animation-group TXT was already saved in the Backups folder." if backup["reused"]
+                    else "Your previous animation-group TXT was saved in the Backups folder.",
+                    os.path.join(backup["folder"], backup["name"]))
+            else:
+                text += " The TXT itself was not replaced, so it needed no backup."
+            text += self._restart_note(res)
             buttons = [("open_backup", "Open Backup Folder",
                         lambda: self.open_folder(os.path.join(backup["folder"], backup["name"])))] if saved else []
             self.show_result("success", heading, text, buttons)
@@ -650,26 +898,45 @@ class App(object):
             self.set_status("ok", STATUS_MATCH)
             self.show_result("success", "Your data already matches",
                              "Character Tools data already matches the animation-group TXT in SFM. Nothing was "
-                             "changed.")
+                             "changed." + self._restart_note(res))
         elif o == "UNVERIFIED":
             self.prepared = None
-            self.show_result("error", *TEXT["UNVERIFIED"])
-        elif o == "REFUSED" and (res.get("details") or {}).get("gate"):
-            self.show_wait_for_sfm(replace)
-        elif o in UNSETTLED:
+            heading, text = TEXT["UNVERIFIED"]
+            backup = res.get("user_backup") or {}
+            if backup.get("previous_txt_replaced"):
+                text += "\n\nYour previous animation-group TXT is in the Backups folder.\n%s" % os.path.join(
+                    backup["folder"], backup["name"])
+            self.show_result("error", heading, text)
+        elif o in ("REFUSED", "ABANDONED") and (res.get("details") or {}).get("gate"):
+            self._show_refused(res)
+        elif o in UNSETTLED and self._key(res) != "BACKUP_FAILED":
             self._recheck(res)
         else:
             self.prepared = None
             self.show_result("warning", *self._text(res))
 
+    @staticmethod
+    def _restart_note(res):
+        """The backend's final process check, in its words: detected and uncertain are different."""
+        return "\n\n" + MESSAGES[res["restart_notice"]] if res.get("restart_required") else ""
+
     # ------------------------------------------------------------ recovery
     def on_recover(self):
-        self._start("recover", ["recover"], "Recovering. Keep SFM closed until this finishes.", self._after_recover)
+        self._start("recover", ["recover"], "Recovering. Keep Source Filmmaker and the SDK Launcher closed until "
+                                             "this finishes.", self._after_recover)
 
     def _after_recover(self, res):
         o = res.get("outcome")
         if o == "REFUSED" and (res.get("details") or {}).get("gate"):
-            self.show_recovery("SFM appears to be open. Close SFM, then choose Recover.")
+            d = res["details"]
+            if d.get("status") == "RUNNING":
+                names = running(d["blockers"])
+                text = "%s %s still running. Recovery did not start, and nothing was changed. Close %s normally" % (
+                    sentence(names), "are" if " and " in names else "is", names)
+            else:
+                text = ("Windows couldn't confirm whether Source Filmmaker and the SDK Launcher are closed. Recovery did "
+                        "not start, and nothing was changed. Close both normally")
+            self.show_recovery(text + ", then choose Recover. Recovery starts only when you choose it.")
             return
         if o in ("OK", "NOTHING_TO_RECOVER"):
             note = (("success", "Recovered", "Your animation groups and Character Tools data were restored to a "
@@ -680,7 +947,7 @@ class App(object):
                         lambda st: self._after_status(st, note=note[1] + ". " + note[2]
                                                       if st.get("recovery_needed") else note))
         else:
-            self._recheck(res)
+            self._recheck(res, "recover")
 
     # ------------------------------------------------------------ closing
     def on_close(self):
@@ -692,6 +959,16 @@ class App(object):
                 return
             self.run.request_stop()
             self.run.wait(30)
+        elif self.prepared:
+            # Nothing was handed over: end the request, remove what was prepared for it, then close.
+            self._disarm()
+            self._discard(lambda left: self.show_result("warning", "Nothing was changed", "The update was cancelled." +
+                                                        left) if left else self._close())
+            return
+        self._close()
+
+    def _close(self):
+        self._disarm()
         self.closed = True
         self.close_about()
         self.root.destroy()

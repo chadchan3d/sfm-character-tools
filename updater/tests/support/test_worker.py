@@ -161,6 +161,8 @@ def main(argv):
             query = make_query(v.split("||"))
         elif k == "candidate_write_error":
             hooks.candidate_write_error = int(v)
+        elif k == "backup_write_error":
+            hooks.backup_write_error = int(v)
         else:
             raise SystemExit("unknown injection %r" % k)
     if query is not None:

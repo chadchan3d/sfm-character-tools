@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""User-facing TXT backups (L-4 usability refinement).
+"""User-facing TXT backups (L-4 usability refinement; mandatory since the Installation Process
+Detection and Waiting Amendment, revision 2, section 5).
 
-Before a replacement of the installed animation-group TXT, a verified copy of that TXT is saved in
-`<cfg>\\sfm_character_tools_backups\\`, a folder for the user to open and reuse. It is separate from,
-and in addition to, the protected transaction storage (snapshots and retired files), which is
-unchanged.
+Before every replacement of the installed animation-group TXT, the backend itself (backend._activate)
+saves a verified copy of that TXT in `<cfg>\\sfm_character_tools_backups\\`, a folder for the user to
+open and reuse. No caller can skip it: a backup that cannot be made or verified ends the attempt. It
+is separate from, and in addition to, the protected transaction storage (snapshots and retired
+files), which is unchanged.
 
-The copy must have the SHA-256 the replacement is bound to (`--confirm-sha`). The backend refuses
-any replacement whose installed TXT no longer has that identity, so a completed replacement always
-replaced exactly the TXT saved here. Files are created new (CREATE_NEW) and never overwritten; an
+The copy must have the SHA-256 the replacement is bound to (`--confirm-sha`). It is verified again
+through a handle that is then held until the replacement ends (hold), so it cannot be changed or
+removed in between, and the backend moves only a TXT with that same identity. Files are created new (CREATE_NEW) and never overwritten; an
 existing updater backup with identical content is reused instead of adding another copy.
 """
 import hashlib
@@ -16,7 +18,7 @@ import os
 import re
 import time
 
-from . import official, w32
+from . import hooks, official, w32
 from .messages import Stop
 
 BACKUP_DIR = "sfm_character_tools_backups"
@@ -80,13 +82,15 @@ def save_previous_txt(layout, expected_sha, now=None):
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     for i in range(1, 1000):
         name = "%s%s%s.txt" % (BASE, stamp, "" if i == 1 else "_%d" % i)
-        ok, err = w32.write_new_file(os.path.join(folder, name), data)
+        ok, err = w32.write_new_file(os.path.join(folder, name), data,
+                                     inject_error=hooks.backup_write_error)
         if ok:
             break
         if err not in ERROR_FILE_EXISTS:
             raise _fail("backup could not be written", error=w32.ename(err))
     else:
         raise _fail("no free backup name")
+    hooks.barrier("backup_written")
     try:
         verified = sha(_read(os.path.join(folder, name), len(data))) == expected_sha
     except OSError:
@@ -94,3 +98,19 @@ def save_previous_txt(layout, expected_sha, now=None):
     if not verified:
         raise _fail("backup could not be verified", name=name)
     return {"folder": folder, "name": name, "sha256": expected_sha, "reused": False}
+
+
+def hold(backup, expected_sha):
+    """Re-verify a saved backup and keep it from being changed, renamed or deleted while the handle is
+    open. Returns (handle, None) or (None, reason)."""
+    path = os.path.join(backup["folder"], backup["name"])
+    a = w32.attrs(path)
+    if a == w32.INVALID_FILE_ATTRIBUTES or a & (w32.FILE_ATTRIBUTE_DIRECTORY | w32.FILE_ATTRIBUTE_REPARSE_POINT):
+        return None, "the saved backup is no longer a plain file"
+    h, err = w32.create_file(path, w32.GENERIC_READ, w32.FILE_SHARE_READ, w32.OPEN_EXISTING)
+    if h is None:
+        return None, "the saved backup could not be opened: %s" % w32.ename(err)
+    if w32.sha_handle(h)[0] != expected_sha:
+        w32.close(h)
+        return None, "the saved backup no longer matches the TXT being replaced"
+    return h, None

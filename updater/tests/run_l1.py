@@ -401,7 +401,7 @@ def noop_ok(step):
 
 
 # ------------------------------------------------------------------ process drivers
-KEEP = ("process_status", "noop_verification", "transactions_checked", "correspondence", "restart_required",
+KEEP = ("process_status", "noop_verification", "transactions_checked", "correspondence", "restart_required", "restart_notice",
         "post_install_process_status", "installed_state", "prepid", "confirm_sha", "candidate", "kind",
         "recovery_needed", "process_forms_used", "forward_failure", "txid", "workflow", "consent_required",
         "official", "source", "destination",
@@ -1361,6 +1361,11 @@ def group_J():
                           ("J4_query_empty_list", "empty", "UNKNOWN"),
                           ("J5_entry_without_name", "names:", "UNKNOWN"),
                           ("J6_worker_missing_from_list", "noself:notsfm.exe", "UNKNOWN")):
+        # Exactly what was detected, and nothing about SFM being open when Windows gave no usable answer.
+        says = ("Windows couldn't confirm whether" if want == "UNKNOWN" else
+                {"J1_process_running": "Source Filmmaker is still running. Close it",
+                 "J1b_launcher_running": "The SDK Launcher is still running. Close it",
+                 "J1c_both_running_mixed_case": "Source Filmmaker and the SDK Launcher are still running."}[nm])
         cfg = make_install(nm)
         before = tree(cfg)
         s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, inject={"process": inj})]
@@ -1370,7 +1375,8 @@ def group_J():
         ok, d = final_is(cfg, ("G1", "g1"))
         v = s[0]["outcome"] == "REFUSED" and want in json.dumps(s[0]["details"]) and zero_excl(s[0]) and \
             before == mid and not txdirs(cfg) and s[1]["outcome"] == "REFUSED" and ok and rec_terminal_ok(s[2]) \
-            and "Close SFM" in (s[0]["message"] or "")
+            and all((x["message"] or "").startswith(says) for x in s[:2]) \
+            and (want == "RUNNING" or "running" not in s[0]["message"])
         R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
                                "process status %s -> install REFUSED at the pre-lock gate (no transaction, no lock, "
                                "0 exclusive opens), recovery REFUSED; exact G1 set" % want if v else
@@ -1585,7 +1591,7 @@ def group_X():
     ok, d = final_is(cfg, ("G3", "g3"))
     excl_prep = pr.get("trace_summary", {}).get("n_exclusive_authority_opens")
     v = (pr["outcome"] == "PREPARED" and (pr.get("process_status") or [None])[0] == "RUNNING"
-         and "Close SFM before installing" in (pr["message"] or "") and before == mid and excl_prep == 0
+         and "Source Filmmaker is running. Close it before installing." in (pr["message"] or "") and before == mid and excl_prep == 0
          and not pr["trace_summary"]["installation_lock_opens"]
          and sorted(os.path.basename(k) for k in staged) == sorted([GEN["g3"]["sidecar"], "manifest.json",
                                                                     "prepared.json"])
@@ -1617,13 +1623,17 @@ def group_X():
                            if v else "unexpected %s" % rows, {"rows": rows}))
     # X3 post-install process-status recheck (gate CLEAR, gate CLEAR, then RUNNING / UNKNOWN).
     for nm, third, key in (("X3a_post_install_running", RUNNING, "RESTART_RUNNING"),
+                           ("X3a2_post_install_launcher", "names:qsdklauncher.exe", "RESTART_LAUNCHER"),
                            ("X3b_post_install_unknown", "raise", "RESTART_UNKNOWN")):
         cfg = make_install(nm, master="G3", gens=("g1",))
         s = [activate(nm, "act", cfg, "rebuild", SHA["G3"], inject={"process_seq": "clear||clear||" + third})]
         ok, d = final_is(cfg, ("G3", "g3"))
-        want = "SFM was started during installation" if key == "RESTART_RUNNING" else "could not be confirmed"
+        want = {"RESTART_RUNNING": "Source Filmmaker was running when the update finished",
+                "RESTART_LAUNCHER": "The SDK Launcher was running when the update finished",
+                "RESTART_UNKNOWN": "could not be confirmed"}[key]
         v = (s[0]["outcome"] == "COMPLETE" and ok and s[0].get("restart_required") is True
-             and want in (s[0]["message"] or "") and (s[0].get("correspondence") or {}).get("ok") is True
+             and want in (s[0]["message"] or "") and s[0].get("restart_notice") == key
+             and (s[0].get("correspondence") or {}).get("ok") is True
              and len(s[0].get("process_forms_used") or []) == 3)
         R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
                                "installation verified and kept; post-install status %s -> restart required, "
@@ -1639,9 +1649,9 @@ def group_X():
             (s[0].get("post_install_process_status") or [None])[0] == "CLEAR"
         why = "real query CLEAR -> COMPLETE, 'You can now reopen SFM'"
     elif real0[0] == real1[0] == "RUNNING":
-        v = s[0]["outcome"] == "REFUSED" and "Close SFM" in (s[0]["message"] or "") and before == tree(cfg) and \
+        v = s[0]["outcome"] == "REFUSED" and "still running" in (s[0]["message"] or "") and before == tree(cfg) and \
             not txdirs(cfg)
-        why = "real query RUNNING (SFM open for other work) -> install REFUSED 'Close SFM', nothing changed"
+        why = "real query RUNNING (SFM open for other work) -> install REFUSED 'still running', nothing changed"
     else:
         v, why = False, "real process status changed during the case (inconclusive)"
     R.append(finalize_case("X3c_real_process_query", cfg, s, "PASS" if v else "FAIL",
@@ -1822,13 +1832,13 @@ def group_W():
         ok, d = final_is(cfg, ("G3", "g1"))
         sel = None
         v = (steps[0]["outcome"] == "STATUS" and steps[1]["outcome"] == "PREPARED"
-             and "Close SFM before installing" in (steps[1]["message"] or "")
-             and steps[2]["outcome"] == "REFUSED" and "Close SFM" in (steps[2]["message"] or "")
+             and "before installing." in (steps[1]["message"] or "")
+             and steps[2]["outcome"] == "REFUSED" and "still running" in (steps[2]["message"] or "")
              and steps[2]["stdout"] == "RESULT REFUSED" and "trace" not in steps[2]
              and steps[3]["recovery_needed"] is False and steps[4]["outcome"] == "REFUSED" and ok
              and not txdirs(cfg))
         why = ("product worker, real query RUNNING (SFM open for other work): prepare-rebuild PREPARED with the "
-               "'close SFM' note; install and recover REFUSED 'Close SFM'; installation unchanged")
+               "note naming what is running; install and recover REFUSED 'still running'; installation unchanged")
     else:
         v, why, sel = False, "real process status changed during the case (inconclusive)", None
     for x in steps:
@@ -2787,8 +2797,8 @@ def group_Q():
     s = [download_op(nm, "download", cfg, "data-v1.0.0", S1_SHA, inject={"process": RUNNING})]
     s.append(install(nm, "install", cfg, s[0].get("prepid", ""), s[0].get("confirm_sha", ""), accept=True, trust=True,
                      inject={"process": RUNNING}))
-    v = (s[0]["outcome"] == "PREPARED" and "Close SFM before installing" in (s[0]["message"] or "")
-         and s[1]["outcome"] == "REFUSED" and "Close SFM" in (s[1]["message"] or "")
+    v = (s[0]["outcome"] == "PREPARED" and "Source Filmmaker is running. Close it before installing." in (s[0]["message"] or "")
+         and s[1]["outcome"] == "REFUSED" and "Source Filmmaker is still running" in (s[1]["message"] or "")
          and active_set(tree(cfg)) == act0 and not txdirs(cfg))
     R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
                            "SFM running (injected): download prepares into staging with the 'close SFM' note; install "
@@ -2992,12 +3002,20 @@ def test_worker_argv(inject=None, trust=True, net=False, hold=None, marker=None)
     return argv
 
 
+def window_status(status, *blockers):
+    """A detector answer for the window: window_status("RUNNING", "sfm.exe", "qsdklauncher.exe")."""
+    from sfm_character_tools_updater import process_gate as pg
+    found = [(n, 4242 + i) for i, n in enumerate(blockers)]
+    return pg.ProcessStatus(status, ", ".join("%s (process %d)" % b for b in found) or "test", found)
+
+
 class Gui(object):
     """The real App (withdrawn window) driven in this process: buttons are invoked exactly as a
     click would; the file picker, the close confirmation and Open Backup Folder are answered or
     recorded by the case."""
 
-    def __init__(self, cfg, worker_argv="test", memory_limit=None, pick=None, confirm_close=True, settle=True, **kw):
+    def __init__(self, cfg, worker_argv="test", memory_limit=None, pick=None, confirm_close=True, settle=True,
+                 process_status=None, clock=None, **kw):
         import tkinter as tk
         import tempfile
         from sfm_character_tools_updater.gui import app as gapp
@@ -3020,7 +3038,9 @@ class Gui(object):
         self.app = gapp.App(self.root, installations=[cfg], worker_argv=argv, memory_limit=memory_limit, env=ENV,
                             pick_file=lambda: self.pick or "", pick_folder=lambda: "",
                             confirm_close=lambda t: (self.close_texts.append(t), self.confirm)[1],
-                            open_folder=self.opened.append)
+                            open_folder=self.opened.append, clock=clock,
+                            # The window's own checks: CLEAR unless the case says otherwise (as run_op does).
+                            process_status=process_status or (lambda: window_status("CLEAR")))
         if settle:
             self.settle()
 
@@ -3069,6 +3089,7 @@ class Gui(object):
         import gc
         if self.app is not None and not self.app.closed:
             self.app.on_close()
+            self.pump(lambda: self.app.closed, 60)  # it first discards data prepared for a pending request
         try:
             self.root.destroy()
         except Exception:
@@ -3106,7 +3127,8 @@ EXACT = {
     "updated": "Your chosen animation-group TXT and matching Character Tools data are installed.",
     "saved": "Your previous animation-group TXT was saved in the Backups folder.",
     "status": "Installed animation-group TXT and Character Tools data match.",
-    "rebuilt": "Character Tools data now matches the animation-group TXT in SFM.",
+    "rebuilt": "Character Tools data now matches the animation-group TXT in SFM. The TXT itself was not replaced, so "
+               "it needed no backup.",
 }
 
 
@@ -3248,10 +3270,9 @@ def group_U():
     bk = backups(cfg) or {}
     v = (v1["heading"] == "The file you chose changed" and active_set(tree(cfg)) == act0
          and "Backups" not in v1["text"] and all(h == SHA["G1"] for h in bk.values())
-         and (g.results()[-1]["user_backup"] or {}).get("previous_txt_replaced") is False)
+         and bk == {} and g.commands()[-1] == "discard-prepared" and staging_entries(cfg) == [])
     R.append(gui_case(nm, cfg, g, v, "chosen file changed after the confirmation: 'The file you chose changed', "
-                                     "nothing replaced, no backup claimed (a verified copy of the still-installed "
-                                     "TXT may remain)", [v1], {"backups": bk}))
+                                     "nothing handed to the worker, no backup made, prepared data removed", [v1], {"backups": bk}))
 
     # U7 unusable file and cancelled picker
     nm = "U7_unusable_file_and_cancelled_picker"
@@ -3314,7 +3335,8 @@ def group_U():
     g.click("official")
     v4 = g.view()
     v = (v1["heading"] == "Published version available"
-         and v1["text"] == "A published animation-group TXT and matching Character Tools data are available to install."
+         and v1["text"] == "A published animation-group TXT and matching Character Tools data are available to install. "
+                           "If your current animation-group TXT is replaced, it is saved in the Backups folder first."
          and v1["panel_labels"]["download"] == "Download and Install" and v2["heading"] == "Replace your animation groups?"
          and EXACT["replace_backup"] in v2["text"] and v3["heading"] == "Published version 1.0.0 installed"
          and EXACT["saved"] in v3["text"] and ok and list(bk.values()) == [SHA["G1"]]
@@ -3325,50 +3347,8 @@ def group_U():
                                      "-> installed with the previous TXT backed up -> next check 'Published version "
                                      "already installed' (version 1.0.0)", [v1, v2, v3, v4]))
 
-    # U10 / U11 SFM RUNNING or UNKNOWN: Update Using SFM's TXT prepares, asks to close SFM, then finishes
-    for nm, form in (("U10_update_waits_for_sfm_running", RUNNING), ("U11_update_waits_for_state_unknown", "raise")):
-        cfg = make_install(nm, master="G3", gens=("g1",))
-        g = Gui(cfg)
-        g.app.worker_argv = test_worker_argv(inject={"process": form})
-        act0 = active_set(tree(cfg))
-        g.click("rebuild")
-        v1 = g.view()
-        unchanged = active_set(tree(cfg)) == act0
-        g.app.panel_buttons["finish"].invoke()
-        g.settle()
-        v2 = g.view()
-        still = active_set(tree(cfg)) == act0
-        g.app.worker_argv = test_worker_argv()
-        g.panel("finish")
-        v3 = g.view()
-        ok, d = final_is(cfg, ("G3", "g3"))
-        v = (v1["screen"] == "wait" and v1["heading"] == "Close SFM to finish"
-             and v1["panel_labels"] == {"finish": "Finish Update", "cancel": "Cancel"} and unchanged
-             and v2["screen"] == "wait" and still and v3["heading"] == "Character Tools data updated" and ok
-             and g.commands() == ["status", "prepare-rebuild", "install", "install"])
-        R.append(gui_case(nm, cfg, g, v, "SFM %s: prepared privately, no install, 'Close SFM to finish'; Finish Update "
-                                         "refused while open; Finish Update after SFM closed -> installed" % (
-                                             "RUNNING" if form == RUNNING else "state UNKNOWN"), [v1, v2, v3]))
-
-    # U12 replacement refused while SFM runs: no backup, then completes after SFM closes
-    nm = "U12_replace_waits_for_sfm"
-    cfg = make_install(nm)
-    src = os.path.join(WORK, "ext", nm, "chosen.txt")
-    wcopy(G3_TXT, src)
-    g = Gui(cfg, pick=src)
-    g.click("import")
-    g.app.worker_argv = test_worker_argv(inject={"process": RUNNING})
-    g.panel("replace")
-    v1 = g.view()
-    no_backup = backups(cfg) is None and active_set(tree(cfg)) == expected_active("G1", "g1")
-    g.app.worker_argv = test_worker_argv()
-    g.panel("finish")
-    v2 = g.view()
-    ok, d = final_is(cfg, ("G3", "g3"))
-    v = (v1["screen"] == "wait" and v1["panel_labels"].get("finish") == "Replace Groups" and no_backup
-         and v2["heading"] == "Animation groups updated" and ok and list((backups(cfg) or {}).values()) == [SHA["G1"]])
-    R.append(gui_case(nm, cfg, g, v, "Replace Groups with SFM open: refused, no backup made; Replace Groups after "
-                                     "SFM closed -> replaced with one verified backup", [v1, v2]))
+    # U10-U12, manual waiting ("Finish Update" / "Replace Groups" after closing SFM), are superseded by the
+    # approved automatic wait: group Y covers each of their assertions and more.
 
     # U13 recovery presented and executed; U14 recovery refused while SFM runs
     for nm, form in (("U13_recovery_presented_and_executed", None), ("U14_recovery_refused_sfm_running", RUNNING)):
@@ -3386,8 +3366,9 @@ def group_U():
             why = "interrupted update -> recovery screen (actions unavailable) -> Recover -> 'Recovered'; exact set"
         else:
             v = (st["killed"] and v1["screen"] == "recovery" and v2["screen"] == "recovery"
-                 and "Close SFM, then choose Recover." in v2["text"] and txdirs(cfg))
-            why = "Recover with SFM open -> stays in recovery with 'Close SFM, then choose Recover.'"
+                 and "Source Filmmaker is still running. Recovery did not start" in v2["text"]
+                 and "then choose Recover." in v2["text"] and txdirs(cfg))
+            why = "Recover with SFM open -> stays in recovery and says that it did not start"
         R.append(gui_case(nm, cfg, g, v, why, [v1, v2]))
 
     # U15 worker killed during the update -> recovery, never success
@@ -3407,7 +3388,7 @@ def group_U():
     v2 = g.view()
     ok, d = final_is(cfg, ("G3", "g3"))
     v = (v1["screen"] == "recovery" and "The update stopped unexpectedly" in v1["text"]
-         and "Close SFM, then choose Recover." in v1["text"] and not alive(pid) and v2["heading"] == "Recovered" and ok)
+         and "Nothing was installed" not in v1["text"] and "then choose Recover." in v1["text"] and not alive(pid) and v2["heading"] == "Recovered" and ok)
     R.append(gui_case(nm, cfg, g, v, "worker killed mid-update -> 'The update stopped unexpectedly ... choose "
                                      "Recover' (no success) -> Recover -> exact set", [v1, v2]))
 
@@ -3671,7 +3652,7 @@ def group_U():
         v = (v1["kind"] == "warning" and v1["text"] == M_["SOFTWARE_UNVERIFIED"] and ok and not txdirs(cfg)
              and "success" not in v1["kind"])
     else:
-        v = v1["screen"] == "wait"
+        v = v1["screen"] == "stopped"
     v = v and (argv0[-2:] == ["-m", "sfm_character_tools_updater.worker"] and "test_worker" not in " ".join(argv0)
                and all(r["worker"].get("memory_limit") == supervisor.MEMORY_LIMIT for r in res))
     R.append(gui_case(nm, cfg, g, v, "shipping worker and 2 GiB ceiling, real process query %s" % real0[0], [v1],
@@ -3701,7 +3682,9 @@ def group_U():
     cp = subprocess.run([PY3, "-E", "-s", "-B", "-X", "pycache_prefix=" + NOPYC, "-c",
                          "import sys; import sfm_character_tools_updater.gui.app; "
                          "print(sorted(m for m in sys.modules if m.split('.')[0] in ('http','ssl','socket','urllib') "
-                         "or m.endswith('discovery') or m.endswith('hooks')))"],
+                         "or m.endswith('discovery')), "
+                         "[k for k, v in vars(sys.modules['sfm_character_tools_updater.hooks']).items() "
+                         "if not k.startswith('_') and k not in ('barrier', 'BarrierAbort') and v is not None])"],
                         capture_output=True, text=True, env=ENV, cwd=UPDATER, timeout=120)
     out = os.path.join(WORK, "results", "ops", nm + "__x.json")
     guard(out)
@@ -3715,19 +3698,22 @@ def group_U():
                      "Build Character Tools data from the animation-group TXT already in your SFM folder."),
                     ("import", "Choose Another TXT File", "Select a different animation-group TXT to use in SFM.")]
          and gapp.TITLE == "SFM Control Group Updater"
-         and gapp.REMINDER == "Close SFM before updating its animation-group TXT or Character Tools data."
+         and gapp.REMINDER == ("Save your work. Close Source Filmmaker and the SDK Launcher normally. Keep the Updater "
+                               "open and leave both closed until the Updater finishes. Steam may still show Running. Do "
+                               "not click Stop in Steam. It may close the Updater too.")
          and gapp.FOLDER_PICKER_TITLE == "Select your SourceFilmmaker folder"
          and "initialdir=sfm_folder(self.cfg)" in src_ and "including any changes" not in src_
          and "App(root, installations=startup_installations(sys.argv[1:]))" in main_src and "worker_argv" not in main_src
          and gapp.startup_installations(["--trust-key", "x"]) == gapp.detect_installations()
          and gapp.startup_installations(["--sfm-folder", os.path.dirname(os.path.dirname(os.path.dirname(cfg24)))])[0]
          == os.path.normpath(cfg24)
-         and imports <= {"json", "os", "re", "subprocess", "sys", "tkinter", "..", "..messages", "ctypes", "winreg"}
-         and cp.stdout.strip() == "[]" and all(c.returncode == 2 for c in cps))
+         and imports <= {"hashlib", "json", "os", "re", "subprocess", "sys", "time", "tkinter", "..", "..layout",
+                         "..messages", "..official", "ctypes", "winreg"}
+         and cp.stdout.strip() == "[] []" and "process_status" not in main_src and "clock" not in main_src and all(c.returncode == 2 for c in cps))
     R.append(finalize_case(nm, None, [{"imports": sorted(imports), "gui_import_modules": cp.stdout.strip(),
                                        "worker_rc": [c.returncode for c in cps]}], "PASS" if v else "FAIL",
                            "approved title, labels, descriptions and reminder; the shipping entry passes no test "
-                           "arguments; no network, discovery or seam module at GUI import; the worker rejects test "
+                           "arguments; no network or discovery module at GUI import and every test seam unset; the worker rejects test "
                            "options" if v else "unexpected imports=%s mods=%s rc=%s labels=%s" % (
                                sorted(imports), cp.stdout, [c.returncode for c in cps], labels)))
     return R
@@ -3940,7 +3926,7 @@ def group_P():
         master_sha = sha_file(os.path.join(cfg, "sfm_defaultanimationgroups.txt"))
         args_ = ["install", "--prepared", pr.get("prepid", ""), "--confirm-sha", pr.get("confirm_sha", "")]
         if kind == "import":
-            args_ += ["--accept-replacement", "--backup-txt"]  # exactly as the GUI's Replace Groups
+            args_ += ["--accept-replacement"]  # exactly as the GUI's Replace Groups
         st = run_op(nm, "install", args_, cfg)
         steps = [pr, st]
         if expect is None:
@@ -4185,9 +4171,837 @@ def group_P():
     return R
 
 
+# ------------------------------------------------------------------ Installation UX Stage 2 (amendment revision 2)
+LAUNCHER_ONLY = "names:qsdklauncher.exe"
+BACKUP_REL = "sfm_character_tools_backups"
+
+
+def backup_is(cfg, *masters):
+    """The Backups folder holds exactly one verified copy of each named TXT and nothing else."""
+    return sorted((backups(cfg) or {}).values()) == sorted(SHA[m] for m in masters)
+
+
+def log_text(cfg):
+    p = os.path.join(cfg, "sfm_character_tools_updater", "official_releases.log")
+    return open(p, "rb").read() if os.path.exists(p) else None
+
+
+def without_backups(t):
+    return {k: v for k, v in t.items() if not k.startswith(BACKUP_REL)}
+
+
+def group_V():
+    """Mandatory user backup, request evidence and process gates, in the worker and backend themselves."""
+    R = []
+    ensure_packages()
+    seq = lambda *f: {"process_seq": "||".join(f)}
+
+    # V1 every kind of actual replacement, with no backup flag from the caller
+    nm = "V1a_import_backup_without_flag"
+    cfg = make_install(nm)
+    s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT)]
+    b = s[0].get("user_backup") or {}
+    v = (s[0]["outcome"] == "COMPLETE" and final_is(cfg, ("G3", "g3"))[0] and backup_is(cfg, "G1")
+         and b.get("previous_txt_replaced") is True and b.get("sha256") == SHA["G1"] and b.get("reused") is False
+         and [sha_file(p) for p in retired_masters(cfg)] == [SHA["G1"]] and "--backup-txt" not in s[0]["args"])
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "import without --backup-txt: exact previous TXT saved in the Backups folder; transaction "
+                           "storage unchanged" if v else "unexpected %s %s" % (outcomes(s), b)))
+    nm = "V1b_official_backup_consent_and_recognized"
+    cfg = make_install(nm)
+    pr = official_prep(nm, "customized", cfg, pkgdir("G3_s5"))
+    s = [pr, install(nm, "customized", cfg, pr["prepid"], pr["confirm_sha"], accept=True)]
+    ok1 = backup_is(cfg, "G1")
+    pr = official_prep(nm, "recognized", cfg, pkgdir("G1_s6"))
+    s += [pr, install(nm, "recognized", cfg, pr["prepid"], pr["confirm_sha"])]
+    v = (ok1 and pr["consent_required"] is False and s[1]["outcome"] == s[3]["outcome"] == "COMPLETE"
+         and final_is(cfg, ("G1", "g1"))[0] and backup_is(cfg, "G1", "G3")
+         and s[3]["user_backup"]["sha256"] == SHA["G3"] and s[3]["user_backup"]["previous_txt_replaced"] is True)
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "official data over a customized TXT and, without a separate confirmation, over a recognized "
+                           "official TXT: both previous TXTs saved exactly" if v else "unexpected %s" % outcomes(s)))
+    nm = "V1c_identical_import_that_moves_the_txt"
+    cfg = make_install(nm, master="G3", gens=("g1",))
+    s = [activate(nm, "act", cfg, "replace", SHA["G3"], source=G3_TXT, accept=False)]
+    v = (s[0]["prepare"]["consent_required"] is False and s[0]["outcome"] == "COMPLETE"
+         and final_is(cfg, ("G3", "g3"))[0] and len(retired_masters(cfg)) == 1 and backup_is(cfg, "G3"))
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "byte-identical import with outdated data: no extra confirmation, but the TXT is moved, so it "
+                           "is backed up" if v else "unexpected %s" % outcomes(s)))
+    nm = "V1d_no_backup_when_txt_stays"
+    cfg = make_install(nm, master="G3", gens=("g1",))
+    s = [activate(nm, "rebuild", cfg, "rebuild", SHA["G3"]),
+         activate(nm, "rebuild_noop", cfg, "rebuild", SHA["G3"]),
+         activate(nm, "import_noop", cfg, "replace", SHA["G3"], source=G3_TXT, accept=False)]
+    pr = official_prep(nm, "official", cfg, pkgdir("G3_s5"))
+    s += [pr, install(nm, "official_noop", cfg, pr["prepid"], pr["confirm_sha"])]
+    v = (s[0]["outcome"] == "COMPLETE" and all(noop_ok(x) for x in (s[1], s[2], s[4])) and backups(cfg) is None
+         and not any(x.get("user_backup") for x in s))
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "rebuild and the three verified no-ops leave the TXT in place: no backup" if v else
+                           "unexpected %s" % outcomes(s)))
+
+    # V2 the original defect: an uncertain or blocked eligibility check followed by CLEAR
+    for nm, first in (("V2a_running_then_clear", RUNNING), ("V2b_launcher_then_clear", LAUNCHER_ONLY),
+                      ("V2c_unknown_then_clear", "raise")):
+        cfg = make_install(nm)
+        pr = prepare(nm, "p", cfg, "replace", G3_TXT)
+        before = tree(cfg, True)
+        a = ["install", "--prepared", pr["prepid"], "--confirm-sha", SHA["G1"], "--accept-replacement"]
+        s = [pr, run_op(nm, "with_flag", a + ["--backup-txt"], cfg, inject=seq(first, "clear", "clear", "clear")),
+             run_op(nm, "without_flag", a, cfg, inject=seq(first, "clear", "clear", "clear"))]
+        same = tree(cfg, True) == before
+        s.append(run_op(nm, "new_request", a, cfg))
+        v = (all(x["outcome"] == "REFUSED" and x["details"].get("gate") == "pre-lock" and not x.get("user_backup")
+                 and len(x["process_forms_used"]) == 1 for x in s[1:3]) and same
+             and s[3]["outcome"] == "COMPLETE" and backup_is(cfg, "G1"))
+        R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                               "refused at the first check with or without the flag; the later CLEAR is never used and "
+                               "nothing is written; only a new request replaces the TXT, with its backup" if v else
+                               "unexpected %s" % outcomes(s)))
+
+    # V3-V5 the required backup fails
+    for nm, kw, tamper in (("V3_backup_write_failure", {"inject": {"backup_write_error": 112}}, None),
+                           ("V4a_backup_digest_mismatch", {"stop_at": "backup_written"}, "alter"),
+                           ("V4b_backup_missing_after_write", {"stop_at": "backup_written"}, "remove"),
+                           ("V5a_saved_backup_altered", {"stop_at": "backup_saved"}, "alter"),
+                           ("V5b_saved_backup_removed", {"stop_at": "backup_saved"}, "remove")):
+        cfg = make_install(nm)
+
+        def hit(name, cfg=cfg, tamper=tamper):
+            d = os.path.join(cfg, BACKUP_REL)
+            f = os.path.join(d, os.listdir(d)[0])
+            if tamper == "alter":
+                wappend(f, b"X")
+            else:
+                wremove(f)
+            return tamper
+        s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, before_go=hit if tamper else None, **kw)]
+        late = nm.startswith("V5")
+        s.append(recover(nm, "rec", cfg))
+        v = (s[0]["outcome"] == ("ABANDONED" if late else "REFUSED") and "Backups folder" in (s[0]["message"] or "")
+             and final_is(cfg, ("G1", "g1"))[0] and not s[0].get("user_backup") and bool(txdirs(cfg)) == late
+             and zero_excl(s[0]) != late and rec_terminal_ok(s[1]))
+        R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                               "%s -> %s; the installed TXT is not moved and no backup is claimed" % (
+                                   nm[3:].strip("_"), s[0]["outcome"]) if v else "unexpected %s %s" % (
+                                   outcomes(s), s[0].get("details"))))
+    nm = "V4c_backups_folder_unusable"
+    rows = []
+    for kind in ("file", "junction"):
+        cfg = make_install(nm + kind)
+        if kind == "file":
+            wbytes(os.path.join(cfg, BACKUP_REL), b"not a folder")
+        else:
+            other = os.path.join(WORK, "ext", nm)
+            wmkdirs(other)
+            junction(os.path.join(cfg, BACKUP_REL), other)
+        st = activate(nm + kind, "act", cfg, "replace", SHA["G1"], source=G3_TXT)
+        rows.append(st)
+    v = all(x["outcome"] == "REFUSED" and "Backups folder" in x["message"] for x in rows) and not txdirs(cfg) \
+        and final_is(cfg, ("G1", "g1"))[0] and os.listdir(other) == []
+    R.append(finalize_case(nm, cfg, rows, "PASS" if v else "FAIL",
+                           "a file or a link in place of the Backups folder -> REFUSED, nothing replaced" if v else
+                           "unexpected %s" % outcomes(rows)))
+
+    # V6 safe reuse and no overwrite
+    nm = "V6_reuse_and_no_overwrite"
+    cfg = make_install(nm)
+    d = os.path.join(cfg, BACKUP_REL)
+    wcopy(G1_TXT, os.path.join(d, "sfm_defaultanimationgroups_backup_20250101-000000.txt"))
+    wbytes(os.path.join(d, "sfm_defaultanimationgroups_backup_20250102-000000.txt"), b"another backup\n")
+    wcopy(G1_TXT, os.path.join(d, "my own copy.txt"))
+    before = backups(cfg)
+    s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT)]
+    b = s[0].get("user_backup") or {}
+    v = (s[0]["outcome"] == "COMPLETE" and backups(cfg) == before and b.get("reused") is True
+         and b.get("name") == "sfm_defaultanimationgroups_backup_20250101-000000.txt")
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "the identical updater backup is verified and reused; every file in the folder unchanged" if v
+                           else "unexpected %s %s" % (outcomes(s), b)))
+
+    # V7 the verified backup cannot be changed while the TXT is being replaced
+    nm = "V7_backup_held_during_replacement"
+    cfg = make_install(nm)
+    tried = []
+
+    def attack(name):
+        d = os.path.join(cfg, BACKUP_REL)
+        f = os.path.join(d, os.listdir(d)[0])
+        for what in (lambda: open(f, "ab"), lambda: os.remove(f), lambda: os.rename(f, f + ".x")):
+            try:
+                what()
+                tried.append("done")
+            except OSError as e:
+                tried.append(getattr(e, "winerror", None) or e.errno)
+        return tried
+    s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, stop_at="act_moved_forward_2",
+                  before_go=attack)]
+    v = s[0]["outcome"] == "COMPLETE" and len(tried) == 3 and "done" not in tried and backup_is(cfg, "G1")
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "writing, deleting and renaming the backup during the replacement are all refused by Windows"
+                           if v else "unexpected %s %s" % (outcomes(s), tried)))
+
+    # V8 the TXT changes after its backup; interruption after the backup; reuse by the next request
+    nm = "V8a_txt_edited_after_backup"
+    cfg = make_install(nm)
+    master = os.path.join(cfg, "sfm_defaultanimationgroups.txt")
+    s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, stop_at="backup_saved",
+                  before_go=lambda n: wappend(master, b"\n// newer edit\n"))]
+    v = (s[0]["outcome"] == "ABANDONED" and open(master, "rb").read().endswith(b"// newer edit\n")
+         and backup_is(cfg, "G1") and s[0]["user_backup"]["previous_txt_replaced"] is False)
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "edited after the backup -> ABANDONED, the newer edit kept, the backup reported as not a "
+                           "replacement" if v else "unexpected %s" % outcomes(s)))
+    nm = "V8b_killed_after_backup"
+    cfg = make_install(nm)
+    s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, stop_at="backup_saved", action="kill"),
+         status(nm, "status", cfg), activate(nm, "again", cfg, "replace", SHA["G1"], source=G3_TXT)]
+    v = (s[0]["killed"] and s[1]["recovery_needed"] is False and s[2]["outcome"] == "COMPLETE"
+         and s[2]["user_backup"]["reused"] is True and backup_is(cfg, "G1"))
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "killed right after the backup: nothing to recover; the next request reuses the same backup"
+                           if v else "unexpected %s" % outcomes(s)))
+
+    # V9 post-lock gate for each action, including the no-op
+    for nm, master_, prep, want_tx in (
+            ("V9a_post_lock_import", "G1", lambda n, c: prepare(n, "p", c, "replace", G3_TXT), True),
+            ("V9b_post_lock_official", "G1", lambda n, c: official_prep(n, "p", c, pkgdir("G3_s5")), True),
+            ("V9c_post_lock_rebuild", "G3", lambda n, c: prepare(n, "p", c, "rebuild"), True),
+            ("V9d_post_lock_noop", "G1", lambda n, c: prepare(n, "p", c, "rebuild"), False)):
+        for form, says in ((RUNNING, "Source Filmmaker is still running"),
+                           (LAUNCHER_ONLY, "The SDK Launcher is still running"), ("raise", "Windows couldn't confirm")):
+            case = nm + "_" + {RUNNING: "running", LAUNCHER_ONLY: "launcher", "raise": "unknown"}[form]
+            cfg = make_install(case, master=master_)
+            pr = prep(case, cfg)
+            act0 = active_set(tree(cfg))
+            s = [pr, install(case, "blocked", cfg, pr["prepid"], pr["confirm_sha"], accept=True,
+                             inject=seq("clear", form, "clear", "clear"))]
+            replaces = nm[:3] in ("V9a", "V9b") or pr["kind"] == "replace"
+            b = s[1].get("user_backup")
+            v = (s[1]["outcome"] == ("ABANDONED" if want_tx else "REFUSED") and s[1]["message"].startswith(says)
+                 and s[1]["details"]["gate"] == "post-lock" and len(s[1]["process_forms_used"]) == 2
+                 and active_set(tree(cfg)) == act0 and zero_excl(s[1]) and bool(txdirs(cfg)) == want_tx
+                 and (backup_is(cfg, "G1") and b["previous_txt_replaced"] is False if replaces else
+                      backups(cfg) is None and not b))
+            s.append(status(case, "status", cfg))
+            v = v and s[2]["recovery_needed"] is False
+            R.append(finalize_case(case, cfg, s, "PASS" if v else "FAIL",
+                                   "%s under the lock -> refused before any protected open; a later CLEAR is not used; "
+                                   "an existing backup is reported as not a replacement" % says if v else
+                                   "unexpected %s %s" % (outcomes(s), s[1].get("details"))))
+
+    # V10 the local record of official releases changes between preparation and installation
+    for nm in ("V10a_newer_release_recorded", "V10b_release_record_removed", "V10c_release_record_damaged"):
+        cfg = make_install(nm)
+        pr = official_prep(nm, "p", cfg, pkgdir("G3_s5"))
+        s = [pr]
+        lp = os.path.join(cfg, "sfm_character_tools_updater", "official_releases.log")
+        if nm.startswith("V10a"):
+            s.append(official_prep(nm, "newer", cfg, pkgdir("G1_s6")))
+        elif nm.startswith("V10b"):
+            wremove(lp)
+        else:
+            wappend(lp, b"garbage\n")
+        before = tree(cfg)
+        s.append(install(nm, "act", cfg, pr["prepid"], pr["confirm_sha"], accept=True))
+        want = "record of official releases " + ("is damaged" if nm.startswith("V10c") else "changed")
+        v = s[-1]["outcome"] == "REFUSED" and want in s[-1]["message"] and tree(cfg) == before and backups(cfg) is None
+        R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                               "REFUSED '%s'; no backup, no transaction" % want if v else
+                               "unexpected %s %s" % (outcomes(s), s[-1]["message"])))
+
+    # V11 the physical folders are replaced by identical-looking ones
+    for nm in ("V11a_data_folder_replaced", "V11b_whole_folder_replaced"):
+        cfg = make_install(nm)
+        pr = prepare(nm, "p", cfg, "replace", G3_TXT)
+        target = os.path.join(cfg, "sfm_shared_authority") if nm.startswith("V11a") else cfg
+        guard(target)
+        os.rename(target, target + "_old")
+        shutil.copytree(target + "_old", target)
+        before = tree(cfg, True)
+        s = [pr, install(nm, "act", cfg, pr["prepid"], pr["confirm_sha"], accept=True)]
+        v = (s[1]["outcome"] == "REFUSED" and "Prepare it again" in s[1]["message"]
+             and "folders replaced" in s[1]["details"]["reason"] and tree(cfg, True) == before)
+        R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                               "same bytes in a different physical folder -> REFUSED 'prepare again'; nothing written"
+                               if v else "unexpected %s %s" % (outcomes(s), s[1].get("details"))))
+
+    # V12 recovery: the process state is checked again under the lock, before reconciliation
+    for nm, form, says in (("V12a_recovery_post_lock_running", RUNNING, "Source Filmmaker is still running"),
+                           ("V12b_recovery_post_lock_launcher", LAUNCHER_ONLY, "The SDK Launcher is still running"),
+                           ("V12c_recovery_post_lock_unknown", "end:5", "Windows couldn't confirm")):
+        cfg = make_install(nm)
+        s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, stop_at="act_moved_forward_2",
+                      action="kill")]
+        before = tree(cfg, True)
+        for policy in ("resume", "rollback"):
+            s.append(recover(nm, "blocked_" + policy, cfg, policy, inject=seq("clear", form, "clear", "clear")))
+        s.append(recover(nm, "pre_lock", cfg, inject={"process": form}))
+        same = tree(cfg, True) == before
+        s.append(recover(nm, "clear", cfg))
+        v = (s[0]["killed"] and same and final_is(cfg, ("G3", "g3"))[0] and s[4]["outcome"] == "OK"
+             and all(x["outcome"] == "REFUSED" and x["message"].startswith(says) and not x["transactions"]
+                     and zero_excl(x) for x in s[1:4])
+             and all(x["details"]["gate"] == "recovery-post-lock" and len(x["process_forms_used"]) == 2
+                     and x["trace_summary"]["installation_lock_opens"][0]["ok"] for x in s[1:3])
+             and s[3]["details"]["gate"] == "recovery" and not s[3]["trace_summary"]["installation_lock_opens"]
+             and backup_is(cfg, "G1"))
+        R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                               "CLEAR before the lock, then blocked under it -> REFUSED (resume and rollback); journal and "
+                               "every file unchanged; a later explicit recovery completes exactly" if v else
+                               "unexpected %s %s" % (outcomes(s), [x.get("details") for x in s])))
+
+    # V13 rollback of a failed replacement reports the backup as saved, not as a completed replacement
+    nm = "V13_rollback_reports_backup"
+    cfg = make_install(nm)
+
+    def block(name):
+        t = os.path.join(cfg, "sfm_character_tools_updater", "transactions", txdirs(cfg)[0], "retired",
+                         "manifest.json")
+        wbytes(t, b"occupied")
+        return "occupied"
+    s = [activate(nm, "act", cfg, "replace", SHA["G1"], source=G3_TXT, stop_at="protected", before_go=block)]
+    b = s[0].get("user_backup") or {}
+    v = (s[0]["outcome"] in ("ROLLED_BACK", "CONFLICT") and s[0].get("forward_failure")
+         and final_is(cfg, ("G1", "g1"))[0] and backup_is(cfg, "G1") and b.get("previous_txt_replaced") is False)
+    R.append(finalize_case(nm, cfg, s, "PASS" if v else "FAIL",
+                           "a move fails -> %s, exact previous files; the backup is reported as not a replacement" %
+                           s[0]["outcome"] if v else "unexpected %s %s" % (outcomes(s), s[0].get("details"))))
+    return R
+
+
+class Clock(object):
+    """The window's clock, moved by the case. The scheduling itself stays real."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class Detector(object):
+    """Scripted answers for the window's process checks; the last one repeats."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.times = []
+
+    def __call__(self):
+        self.times.append(time.monotonic())
+        a = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        return a() if callable(a) else a
+
+
+WAIT_NAMES = ("gapp", "CLEAR", "EDITOR", "LAUNCHER", "BOTH", "UNKNOWN", "PARTIAL", "REAL_POLL", "master_of", "begin",
+              "idle", "untouched")
+
+
+def wait_tools():
+    """What groups Y and Y2 share, in the order of WAIT_NAMES."""
+    from sfm_character_tools_updater.gui import app as gapp
+    start_fake()
+    ensure_l3_packages()
+    S1 = pkg_files("L3_s1")
+    CLEAR = window_status("CLEAR")
+    EDITOR = window_status("RUNNING", "sfm.exe")
+    LAUNCHER = window_status("RUNNING", "qsdklauncher.exe")
+    BOTH = window_status("RUNNING", "sfm.exe", "qsdklauncher.exe")
+    UNKNOWN = window_status("UNKNOWN")
+    PARTIAL = window_status("UNKNOWN", "sfm.exe")
+    REAL_POLL = gapp.POLL_SECONDS
+    master_of = lambda cfg: os.path.join(cfg, "sfm_defaultanimationgroups.txt")
+
+    def begin(nm, action, det, clock=None, settle=True, tag="", **kw):
+        """Open the window on a fresh installation and authorize one action, up to its first process check."""
+        noop, offered = kw.pop("noop", False), kw.pop("offered", None)
+        master = "G3" if action == "rebuild" and not noop else "G1"
+        cfg = make_install(nm + tag, master=master, gens=("g1",))
+        src = os.path.join(WORK, "ext", nm + tag, "chosen.txt")
+        wcopy(G1_TXT if noop else G3_TXT, src)
+        if action == "official":
+            serve([(10, "data-v1.0.0", S1, {})])
+            kw.update(net=True, trust=True)
+        g = Gui(cfg, pick=src, process_status=det, clock=clock, **kw)
+        g.src = src
+        g.click(action)
+        if action == "official":
+            if offered:
+                offered(cfg)
+            g.panel("download")
+        if action != "rebuild" and not noop and not offered:
+            assert g.view()["screen"] == "confirm", g.view()
+            if settle:
+                g.panel("replace")
+        return cfg, g
+
+    def idle(g, seconds):
+        """Let the window run on its own."""
+        t0 = time.time()
+        g.pump(lambda: time.time() - t0 > seconds, seconds + 5)
+
+    def untouched(cfg, act0):
+        return (active_set(tree(cfg)) == act0 and backups(cfg) is None and not txdirs(cfg)
+                and LOCK_REL not in tree(cfg))
+
+    env = locals()
+    return [env[n] for n in WAIT_NAMES]
+
+
+def group_Y():
+    """The Updater window's automatic wait, through the real window and real workers."""
+    R = []
+    (gapp, CLEAR, EDITOR, LAUNCHER, BOTH, UNKNOWN, PARTIAL, REAL_POLL, master_of, begin, idle,
+     untouched) = wait_tools()
+    # Y1 the defaults, for each action: RUNNING -> CLEAR -> CLEAR hands over once, on its own
+    v = (gapp.POLL_SECONDS, gapp.CLEAR_SAMPLES, gapp.GUIDANCE_SECONDS, gapp.WAIT_SECONDS) == (0.75, 2, 10, 300)
+    R.append(finalize_case("Y0_defaults", None, [], "PASS" if v else "FAIL",
+                           "750 ms, two consecutive CLEAR, 10 s, five minutes"))
+    for nm, action, done in (("Y1a_rebuild_waits_then_installs_once", "rebuild", "Character Tools data updated"),
+                             ("Y1b_import_waits_then_installs_once", "import", "Animation groups updated"),
+                             ("Y1c_official_waits_then_installs_once", "official", "Published version 1.0.0 installed")):
+        det = Detector(EDITOR, EDITOR, CLEAR, CLEAR, UNKNOWN)
+        cfg, g = begin(nm, action, det)
+        v1 = g.view()
+        quiet = untouched(cfg, active_set(tree(cfg))) and g.commands()[-1] != "install"
+        locked = (str(g.app.inst_box.cget("state")), str(g.app.folder_btn.cget("state")))
+        g.pump(lambda: g.app.screen == "result", 120)
+        v2 = g.view()
+        gaps = [b - a for a, b in zip(det.times, det.times[1:])]
+        idle(g, 1.6)
+        ok, d = final_is(cfg, ("G3", "g3"))
+        v = (v1["screen"] == "wait" and v1["heading"] == "Waiting for Source Filmmaker to close" and quiet
+             and "Requested: " + dict((k, l) for k, l, t in gapp.ACTIONS)[action] in v1["text"]
+             and "SFM folder: " + gapp.sfm_folder(cfg) in v1["text"] and locked == ("disabled", "disabled")
+             and v1["panel_labels"] == {"cancel": "Cancel"} and actions_off(v1)
+             and len(det.times) == 4 and min(gaps) >= 0.7 and v2["heading"] == done and ok
+             and g.commands().count("install") == 1 and sha_file(g.src) == SHA["G3"]
+             and (backups(cfg) is None if action == "rebuild" else backup_is(cfg, "G1"))
+             and ("needed no backup" in v2["text"]) == (action == "rebuild"))
+        R.append(gui_case(nm, cfg, g, v, "RUNNING, RUNNING, CLEAR, CLEAR at 750 ms -> exactly one installation without "
+                                         "another click; nothing written, backed up or locked while waiting; folder "
+                                         "selection and actions disabled", [v1, v2], {"gaps": gaps, "locked": locked}))
+    gapp.POLL_SECONDS = 0.02  # the remaining cases check decisions, not the interval
+
+    # Y2 a blocker that returns resets the count; either blocker
+    nm = "Y2_blocker_returns"
+    det = Detector(EDITOR, CLEAR, LAUNCHER, CLEAR, EDITOR, CLEAR, BOTH, EDITOR)
+    cfg, g = begin(nm, "import", det)
+    act0 = active_set(tree(cfg))
+    g.pump(lambda: len(det.times) >= 12, 30)
+    v1 = g.view()
+    quiet = untouched(cfg, act0) and g.commands() == ["status", "prepare-import"]
+    det.answers = [CLEAR]
+    n = len(det.times)
+    g.pump(lambda: g.app.screen == "result", 120)
+    v2 = g.view()
+    v = (v1["screen"] == "wait" and quiet and len(det.times) - n == 2 and final_is(cfg, ("G3", "g3"))[0]
+         and g.commands().count("install") == 1)
+    R.append(gui_case(nm, cfg, g, v, "single CLEAR results between blockers never install; two in a row do, once",
+                      [v1, v2]))
+
+    # Y3 UNKNOWN ends the request; closing SFM later changes nothing; an explicit retry works
+    for nm, first, action in (("Y3a_running_then_unknown", [EDITOR, UNKNOWN, CLEAR], "import"),
+                              ("Y3b_unknown_first", [PARTIAL, CLEAR], "rebuild"),
+                              ("Y3c_clear_then_unknown", [EDITOR, CLEAR, UNKNOWN, CLEAR], "official")):
+        det = Detector(*first)
+        cfg, g = begin(nm, action, det)
+        act0 = active_set(tree(cfg))
+        g.pump(lambda: g.app.screen == "stopped", 30)
+        v1, n = g.view(), len(det.times)
+        idle(g, 1)
+        quiet = len(det.times) == n and untouched(cfg, act0) and g.view() == v1 and "install" not in g.commands()
+        label = "Try Again" if action == "rebuild" else "Replace Groups"
+        g.app.panel_buttons["details"].invoke()
+        diag = [h for h in g.app.history if h["step"] == "process-check"]
+        g.panel("retry")
+        v2 = g.view()
+        v = (v1["heading"] == "Couldn't check Source Filmmaker" and "Windows couldn't confirm whether" in v1["text"]
+             and ("still running" not in v1["text"] and "is open" not in v1["text"])
+             and ("did show that Source Filmmaker is running" in v1["text"]) == (first[0] is PARTIAL)
+             and v1["panel_labels"] == {"retry": label, "details": "Copy Details", "cancel": "Cancel"} and quiet
+             and len(diag) == 1 and v2["screen"] == "result" and final_is(cfg, ("G3", "g3"))[0]
+             and g.commands().count("install") == 1)
+        R.append(gui_case(nm, cfg, g, v, "UNKNOWN ends the request and is not called an open SFM; later CLEAR is not even "
+                                         "asked for; %s starts a new request" % label, [v1, v2]))
+
+    # Y4 cancel, close, expiry, late answers and stale callbacks
+    nm = "Y4a_cancel_and_stale_callback"
+    det = Detector(EDITOR)
+    cfg, g = begin(nm, "import", det)
+    act0 = active_set(tree(cfg))
+    old = g.app.request
+    det.answers = [CLEAR]
+    old.clear = 1  # one more CLEAR would have been enough
+    g.panel("cancel")
+    v1, n = g.view(), len(det.times)
+    for _ in range(3):
+        g.app._check_request(old)
+    idle(g, 0.5)
+    v = (v1["heading"] == "Nothing was changed" and v1["text"] == "The update was cancelled." and len(det.times) == n
+         and untouched(cfg, act0) and staging_entries(cfg) == [] and g.app.request is None and g.app.timer is None
+         and g.commands() == ["status", "prepare-import", "discard-prepared"])
+    R.append(gui_case(nm, cfg, g, v, "Cancel ends the request and removes the prepared data; its old callback, called "
+                                     "directly, asks nothing and installs nothing", [v1]))
+    nm = "Y4b_expiry"
+    clock, det = Clock(), Detector(EDITOR)
+    cfg, g = begin(nm, "import", det, clock=clock)
+    act0 = active_set(tree(cfg))
+    clock.t += 9.9
+    idle(g, 0.3)
+    v0 = g.view()
+    clock.t += 0.2
+    idle(g, 0.3)
+    v1 = g.view()
+    det.answers = [CLEAR, LAUNCHER]
+    clock.t += 200
+    idle(g, 0.3)
+    v2 = g.view()
+    clock.t = 1000.0 + 299.9
+    idle(g, 0.3)
+    still = g.app.screen
+    det.answers = [CLEAR]
+    clock.t = 1000.0 + 300
+    n = len(det.times)
+    g.pump(lambda: g.app.screen == "stopped", 30)
+    v3 = g.view()
+    idle(g, 0.5)
+    v = ("may need more time" not in v0["text"] and "If you've already closed it, it may need more time" in v1["text"]
+         and v2["heading"] == "Waiting for the SDK Launcher to close" and still == "wait" and len(det.times) == n
+         and v3["heading"] == "The update stopped waiting" and "five minutes" in v3["text"]
+         and v3["panel_labels"] == {"retry": "Replace Groups", "cancel": "Cancel"} and untouched(cfg, act0)
+         and "install" not in g.commands())
+    g.panel("retry")
+    v4 = g.view()
+    v = v and v4["heading"] == "Animation groups updated" and g.commands().count("install") == 1
+    R.append(gui_case(nm, cfg, g, v, "guidance after 10 s; the five minutes are not extended by status changes; at expiry "
+                                     "CLEAR is no longer asked for; Replace Groups must be chosen again",
+                      [v0, v1, v2, v3, v4]))
+    nm = "Y4c_answers_that_arrive_too_late"
+    rows, cases = [], [(how, a) for how in ("expired", "cancelled") for a in (CLEAR, EDITOR, UNKNOWN)]
+    for how, answer in cases:
+        clock = Clock()
+
+        def late(how=how, answer=answer):
+            if how == "expired":
+                clock.t += 400
+            else:
+                g.app.panel_buttons["cancel"].invoke()
+            return answer
+        det = Detector(EDITOR, CLEAR, late, CLEAR)
+        cfg, g = begin(nm, "import", det, clock=clock, tag=how + answer[0])
+        act0 = active_set(tree(cfg))
+        g.pump(lambda: len(det.times) >= 3 and g.app.screen in ("stopped", "result"), 60)
+        g.settle()
+        idle(g, 0.4)
+        rows.append((g.view(), untouched(cfg, act0) and len(det.times) == 3 and g.app.request is None, g.commands(),
+                     [h["step"] for h in g.app.history].count("process-check")))
+        if (how, answer) != cases[-1]:
+            g.close()
+    v = all(r[0]["heading"] == ("The update stopped waiting" if c[0] == "expired" else "Nothing was changed")
+            and r[1] and "install" not in r[2] and r[3] == 0 for r, c in zip(rows, cases))
+    R.append(gui_case(nm, cfg, g, v, "CLEAR, RUNNING or UNKNOWN arriving after expiry, or after Cancel was chosen during "
+                                     "the check, is not used: the page is the one for the expiry or the cancellation",
+                      [r[0] for r in rows]))
+    nm = "Y4d_close_while_waiting"
+    det = Detector(EDITOR)
+    cfg, g = begin(nm, "import", det)
+    act0 = active_set(tree(cfg))
+    g.app.on_close()
+    det.answers = [CLEAR]
+    g.pump(lambda: g.app.closed, 60)
+    closed, n = g.app.closed, len(det.times)
+    t0 = time.time()
+    while time.time() - t0 < 0.5:
+        g.tk.update()
+    v = (closed and g.close_texts == [] and untouched(cfg, act0) and staging_entries(cfg) == [] and len(det.times) == n
+         and g.commands() == ["status", "prepare-import", "discard-prepared"])
+    R.append(gui_case(nm, cfg, g, v, "Close ends the request, removes the prepared data and closes; nothing installed",
+                      []))
+    nm = "Y4e_cleanup_failure_is_reported"
+    rows = []
+    for how in ("cancel", "close"):
+        cfg, g = begin(nm, "import", Detector(EDITOR), tag=how)
+        prepid = g.app.prepared["prepid"]
+        wbytes(os.path.join(cfg, "sfm_character_tools_updater", "staging", prepid, "unexpected.bin"), b"x")
+        if how == "cancel":
+            g.panel("cancel")
+        else:
+            g.app.on_close()
+            g.settle()
+        rows.append((g.view(), prepid))
+        if how == "cancel":
+            g.close()
+    v = all("couldn't be removed" in a["text"] and b in a["text"] for a, b in rows) and not g.app.closed
+    R.append(gui_case(nm, cfg, g, v, "prepared data that cannot be removed safely is left and named, on Cancel and on "
+                                     "Close", [r[0] for r in rows]))
+    nm = "Y4f_other_pages_and_folders_end_the_request"
+    cfg2 = make_install(nm + "_other")
+    rows = []
+    for how in ("folder", "home", "result", "twice"):
+        det = Detector(EDITOR)
+        cfg, g = begin(nm, "rebuild", det, tag=how)
+        act0 = active_set(tree(cfg))
+        req = g.app.request
+        if how == "folder":
+            g.app.select_installation(cfg2)
+        elif how == "home":
+            g.app.show_home()
+        elif how == "result":
+            g.app.show_result("info", "x", "y")
+        else:
+            g.app.on_install()  # a second authorization while one is pending is ignored
+        same = g.app.request is req
+        det.answers = [CLEAR]
+        if how == "twice":
+            g.pump(lambda: g.app.screen == "result", 60)
+            rows.append(same and g.commands().count("install") == 1)
+        else:
+            g.settle()
+            idle(g, 0.4)
+            rows.append(not same and g.app.request is None and untouched(cfg, act0) and "install" not in g.commands())
+        if how != "twice":
+            g.close()
+    v = all(rows)
+    R.append(gui_case(nm, cfg, g, v, "choosing another folder or any other page ends the request; a second authorization "
+                                     "cannot start a second one", [], {"rows": rows}))
+
+    # Y5 what the request rests on changes while it waits
+    def edit_master(cfg, g):
+        wappend(master_of(cfg), b"\n// edit while waiting\n")
+
+    def swap(path):
+        guard(path)
+        os.rename(path, path + "_old")
+        shutil.copytree(path + "_old", path)
+    changes = (
+        ("Y5a_active_txt_import", "import", edit_master, "Your animation groups changed"),
+        ("Y5b_active_txt_rebuild", "rebuild", edit_master, "Your data changed"),
+        ("Y5c_active_txt_official", "official", edit_master, "Your animation groups changed"),
+        ("Y5d_chosen_file", "import", lambda c, g: wappend(g.src, b"\n// edit\n"), "The file you chose changed"),
+        ("Y5e_chosen_file_removed", "import", lambda c, g: wremove(g.src), "The file you chose changed"),
+        ("Y5f_prepared_data", "rebuild", lambda c, g: wappend(os.path.join(
+            c, "sfm_character_tools_updater", "staging", g.app.prepared["prepid"], "manifest.json"), b" "),
+         "Your data changed"),
+        ("Y5g_release_record", "official", lambda c, g: official_prep("Y5g", "other_window", c, pkgdir("L3_s2")),
+         "Published version needs checking again"),
+        ("Y5h_data_folder_replaced", "import", lambda c, g: swap(os.path.join(c, "sfm_shared_authority")),
+         "Your data changed"),
+        ("Y5i_whole_folder_replaced", "rebuild", lambda c, g: swap(c), "Your data changed"),
+        ("Y5j_request_altered", "import", lambda c, g: g.app.prepared.update(confirm_sha="0" * 64), "Your data changed"))
+    for nm, action, change, heading in changes:
+        det = Detector(EDITOR)
+        cfg, g = begin(nm, action, det)
+        change(cfg, g)
+        act0 = active_set(tree(cfg))
+        det.answers = [CLEAR]
+        g.pump(lambda: g.app.screen in ("result", "stopped"), 60)
+        v1 = g.view()
+        idle(g, 0.4)
+        v = (v1["heading"] == heading and "Nothing was changed" in v1["text"] + "Nothing was changed" * (
+             "nothing was replaced" in v1["text"]) and untouched(cfg, act0) and "install" not in g.commands()
+             and g.commands()[-1] == "discard-prepared" and g.app.request is None)
+        R.append(gui_case(nm, cfg, g, v, "changed while waiting -> '%s'; never handed to the worker; prepared data "
+                                         "discarded" % heading, [v1]))
+
+    gapp.POLL_SECONDS = REAL_POLL
+    return R
+
+
+def group_Y2():
+    """The Updater window after the handoff: results, refusals, backups, messages and recovery."""
+    R = []
+    (gapp, CLEAR, EDITOR, LAUNCHER, BOTH, UNKNOWN, PARTIAL, REAL_POLL, master_of, begin, idle,
+     untouched) = wait_tools()
+    gapp.POLL_SECONDS = 0.02
+    # Y6 verified no-ops after a wait, with the final process check
+    for nm, action, third, notice in (
+            ("Y6a_noop_rebuild", "rebuild", RUNNING, "Source Filmmaker was running when the update finished"),
+            ("Y6b_noop_import", "import", LAUNCHER_ONLY, "The SDK Launcher was running when the update finished"),
+            ("Y6c_noop_official", "official", "raise", "SFM's state could not be confirmed"),
+            ("Y6d_noop_clear", "rebuild", "clear", None)):
+        det = Detector(EDITOR, CLEAR)
+        # A preparation asks once, an installation three times; each worker process starts its own sequence.
+        inject = {"process_seq": "clear||clear||" + third}
+        if action == "official":
+            # The window never offers a TXT that is already installed, so another window installs the same
+            # release after this one offered it.
+            def other_window(cfg):
+                auth = os.path.join(cfg, "sfm_shared_authority")
+                for f in (os.path.join(auth, GEN["g1"]["sidecar"]), os.path.join(auth, "manifest.json"), master_of(cfg)):
+                    wremove(f)
+                wcopy(G3_TXT, master_of(cfg))
+                wcopy(GEN["g3"]["sidecar_path"], os.path.join(auth, GEN["g3"]["sidecar"]))
+                wcopy(GEN["g3"]["manifest_path"], os.path.join(auth, "manifest.json"))
+            det.answers = [EDITOR]
+            cfg, g = begin(nm, action, det, offered=other_window, inject=inject)
+            det.answers = [CLEAR]
+        else:
+            cfg, g = begin(nm, action, det, noop=True, inject=inject)
+        act0 = active_set(tree(cfg))
+        g.pump(lambda: g.app.screen == "result", 60)
+        v1 = g.view()
+        tail = v1["text"].replace(EXACT["match"], "").strip()
+        v = (v1["heading"] == "Your data already matches" and v1["kind"] == "success" and v1["text"].startswith(EXACT["match"])
+             and (tail == "" if notice is None else tail.startswith(notice)) and active_set(tree(cfg)) == act0
+             and backups(cfg) is None and g.commands().count("install") == 1)
+        R.append(gui_case(nm, cfg, g, v, "waits, verifies, changes nothing, no backup; final check: %s" % (
+            notice or "CLEAR, no warning"), [v1]))
+    for nm, third, notice in (("Y6e_complete_running", RUNNING, "Source Filmmaker was running when the update finished"),
+                              ("Y6f_complete_launcher", LAUNCHER_ONLY, "The SDK Launcher was running"),
+                              ("Y6g_complete_unknown", "raise", "SFM's state could not be confirmed")):
+        cfg, g = begin(nm, "import", Detector(CLEAR), inject={"process_seq": "clear||clear||" + third})
+        v1 = g.view()
+        v = (v1["heading"] == "Animation groups updated" and notice in v1["text"] and EXACT["saved"] in v1["text"]
+             and "was opened" not in v1["text"] and final_is(cfg, ("G3", "g3"))[0])
+        R.append(gui_case(nm, cfg, g, v, "completed and verified, with '%s'" % notice, [v1]))
+
+    # Y7 the worker's own checks refuse after the window saw CLEAR
+    for nm, forms, text, backup in (
+            ("Y7a_late_running", RUNNING, "Source Filmmaker was running when the update checked again. The update did not "
+                                          "start. Nothing was changed.", False),
+            ("Y7b_late_unknown", "raise", "Windows couldn't confirm whether Source Filmmaker and the SDK Launcher are "
+                                          "closed. The update did not start.", False),
+            ("Y7c_late_launcher_after_backup", "clear||" + LAUNCHER_ONLY,
+             "The SDK Launcher was running when the update checked again. The update stopped before it replaced "
+             "anything.", True),
+            ("Y7d_late_unknown_after_backup", "clear||raise", "The update stopped before it replaced anything.", True)):
+        det = Detector(EDITOR, CLEAR)
+        cfg, g = begin(nm, "import", det)
+        g.app.worker_argv = test_worker_argv(inject={"process_seq": forms + "||clear||clear"})
+        g.pump(lambda: g.app.screen in ("stopped", "result"), 60)
+        v1, n = g.view(), len(det.times)
+        idle(g, 1)
+        one = g.commands().count("install") == 1 and len(det.times) == n and g.view() == v1
+        kept = active_set(tree(cfg)) == expected_active("G1", "g1")
+        said = "A backup of your current animation-group TXT was saved in the Backups folder. Your current TXT was not " \
+               "replaced." in v1["text"]
+        g.app.worker_argv = test_worker_argv()
+        g.panel("retry")
+        v2 = g.view()
+        v = (v1["screen"] == "stopped" and text in v1["text"] and one and kept and said == backup
+             and ("Nothing was changed" in v1["text"]) == (not backup) and v1["panel_labels"]["retry"] == "Replace Groups"
+             and v2["heading"] == "Animation groups updated" and backup_is(cfg, "G1")
+             and ("already saved" in v2["text"]) == backup and g.commands().count("install") == 2)
+        R.append(gui_case(nm, cfg, g, v, "refused by the worker: the attempt ends, is not repeated, and says whether a "
+                                         "backup exists; Replace Groups starts a new one", [v1, v2]))
+
+    # Y8 a failed required backup, followed by CLEAR for as long as the window is open
+    nm = "Y8_backup_failure_then_clear"
+    det = Detector(EDITOR, CLEAR)
+    cfg, g = begin(nm, "import", det, inject={"backup_write_error": 112})
+    g.pump(lambda: g.app.screen in ("stopped", "result"), 60)
+    v1 = g.view()
+    g.app.worker_argv = test_worker_argv()
+    idle(g, 1)
+    v = (v1["heading"] == "Nothing was replaced" and "couldn't be saved" in v1["text"] and g.view() == v1
+         and final_is(cfg, ("G1", "g1"))[0] and not txdirs(cfg) and g.commands().count("install") == 1
+         and v1["panel_buttons"] == [])
+    R.append(gui_case(nm, cfg, g, v, "'Nothing was replaced'; the attempt is over although everything is CLEAR", [v1]))
+
+    # Y9 what each state is called
+    nm = "Y9_names_only_what_was_detected"
+    det = Detector(EDITOR)
+    cfg, g = begin(nm, "rebuild", det)
+    views = [g.view()]
+    for a in (LAUNCHER, BOTH, EDITOR):
+        det.answers = [a]
+        idle(g, 0.3)
+        views.append(g.view())
+    g.root.deiconify()
+    g.root.update()
+    texts = [w for w in g.root.winfo_children()[0].winfo_children()]
+    fits = g.root.winfo_reqheight() <= g.root.winfo_height() and g.root.winfo_reqwidth() <= g.root.winfo_width()
+    shown = g.app.panel.winfo_ismapped() and all(b.winfo_ismapped() for b in g.app.panel_buttons.values())
+    g.root.withdraw()
+    h = [x["heading"] for x in views]
+    v = (h == ["Waiting for Source Filmmaker to close", "Waiting for the SDK Launcher to close",
+               "Waiting for Source Filmmaker and the SDK Launcher to close", "Waiting for Source Filmmaker to close"]
+         and views[1]["text"].startswith("The SDK Launcher is still running.") and "Source" not in
+         views[1]["text"].split("Requested")[0] and views[2]["text"].startswith(
+             "Source Filmmaker and the SDK Launcher are still running.")
+         and all("nothing has been changed" in x["text"] and "continue automatically" in x["text"] for x in views)
+         and "Do not click Stop in Steam" in gapp.REMINDER and fits and shown)
+    R.append(gui_case(nm, cfg, g, v, "editor, launcher, both: only what was detected; the page and its Cancel button fit "
+                                     "the window", views, {"fits": fits, "shown": bool(shown)}))
+
+    # Y10 recovery is never started by closing SFM, and is checked again under the lock
+    for nm, forms, says in (("Y10a_recovery_running", RUNNING, "Source Filmmaker is still running."),
+                            ("Y10b_recovery_launcher", LAUNCHER_ONLY, "The SDK Launcher is still running."),
+                            ("Y10c_recovery_unknown", "raise", "Windows couldn't confirm whether"),
+                            ("Y10d_recovery_post_lock", "clear||" + RUNNING, "Source Filmmaker is still running.")):
+        cfg = make_install(nm)
+        st = activate(nm, "interrupt", cfg, "replace", SHA["G1"], source=G3_TXT, stop_at="act_moved_forward_2",
+                      action="kill")
+        before = tree(cfg, True)
+        g = Gui(cfg, inject={"process_seq": forms + "||clear||clear"})
+        v0 = g.view()
+        g.panel("recover")
+        v1 = g.view()
+        same = tree(cfg, True) == before
+        g.app.worker_argv = test_worker_argv()  # SFM is closed now
+        idle(g, 1.2)
+        waits = g.commands() == ["status", "recover"] and tree(cfg, True) == before and g.view() == v1
+        g.panel("recover")
+        v2 = g.view()
+        v = (st["killed"] and v0["screen"] == v1["screen"] == "recovery" and says in v1["text"] and same and waits
+             and "Recovery did not start, and nothing was changed." in v1["text"]
+             and "Recovery starts only when you choose it." in v0["text"] and "Recovery starts only" in v1["text"]
+             and v2["heading"] == "Recovered" and final_is(cfg, ("G3", "g3"))[0] and backup_is(cfg, "G1"))
+        R.append(gui_case(nm, cfg, g, v, "blocked recovery changes nothing and says why; closing SFM does not start it; "
+                                         "choosing Recover again completes it", [v0, v1, v2]))
+
+    # Y11 operations that ended without a verified result, after a wait
+    nm = "Y11a_worker_killed_after_wait"
+    marker = os.path.join(WORK, "markers", nm)
+    os.makedirs(os.path.dirname(marker), exist_ok=True)
+    cfg, g = begin(nm, "import", Detector(EDITOR, CLEAR), hold="act_moved_forward_2", marker=marker)
+    g.pump(lambda: os.path.exists(marker), 120)
+    subprocess.run(["taskkill", "/F", "/PID", str(g.app.run.pid)], capture_output=True)
+    g.settle()
+    v1 = g.view()
+    idle(g, 0.6)
+    n = g.commands()
+    g.app.worker_argv = test_worker_argv()
+    g.panel("recover")
+    v2 = g.view()
+    v = (v1["screen"] == "recovery" and "stopped before it could report a result" in v1["text"]
+         and "Nothing was" not in v1["text"] and n == ["status", "prepare-import", "install", "status"]
+         and v2["heading"] == "Recovered" and final_is(cfg, ("G3", "g3"))[0] and backup_is(cfg, "G1"))
+    R.append(gui_case(nm, cfg, g, v, "worker killed while moving files: recovery offered, nothing claimed, nothing "
+                                     "repeated; Recover completes it", [v1, v2]))
+    nm = "Y11b_ended_after_completion_unreported"
+    marker = os.path.join(WORK, "markers", nm)
+    cfg, g = begin(nm, "import", Detector(CLEAR), settle=False, hold="complete", marker=marker)
+    g.app.panel_buttons["replace"].invoke()
+    g.pump(lambda: os.path.exists(marker), 120)
+    subprocess.run(["taskkill", "/F", "/PID", str(g.app.run.pid)], capture_output=True)
+    g.settle()
+    v1 = g.view()
+    v = (v1["kind"] == "error" and "Nothing was installed" not in v1["text"] and "No unfinished update was found." in
+         v1["text"] and EXACT["status"] in v1["text"] and final_is(cfg, ("G3", "g3"))[0])
+    R.append(gui_case(nm, cfg, g, v, "worker killed after the files were complete: no success and no false 'nothing was "
+                                     "installed'; the installed state is reported as found", [v1]))
+    nm = "Y11c_abandoned_after_backup"
+    marker = os.path.join(WORK, "markers", nm)
+    cfg, g = begin(nm, "import", Detector(CLEAR), settle=False, inject={"candidate_write_error": 112})
+    g.panel("replace")
+    v1 = g.view()
+    v = (v1["heading"] == "The update was not completed" and "Nothing was installed." in v1["text"]
+         and "Your current TXT was not replaced." in v1["text"] and "No unfinished update was found." in v1["text"]
+         and backup_is(cfg, "G1") and final_is(cfg, ("G1", "g1"))[0])
+    R.append(gui_case(nm, cfg, g, v, "a write failure after the backup: nothing installed, backup named, no unfinished "
+                                     "update", [v1]))
+    gapp.POLL_SECONDS = REAL_POLL
+    return R
+
+
 GROUPS = {"A": group_A, "B": group_B, "C": group_C, "D": group_D, "E": group_E, "F": group_F, "G": group_G,
           "H": group_H, "I": group_I, "J": group_J, "K": group_K, "N": group_N, "X": group_X, "W": group_W,
-          "M": group_M, "O": group_O, "W3": group_W3, "Q": group_Q, "W4": group_W4, "U": group_U, "P": group_P}
+          "M": group_M, "O": group_O, "W3": group_W3, "Q": group_Q, "W4": group_W4, "U": group_U, "P": group_P,
+          "V": group_V, "Y": group_Y,
+          "Y2": group_Y2}
 
 
 def main():

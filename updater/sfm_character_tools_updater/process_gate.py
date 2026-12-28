@@ -131,17 +131,28 @@ def process_status(no_window=False):
         return ProcessStatus("UNKNOWN", "query exception: %s" % e)
 
 
+def close_key(status):
+    """The message key that says exactly what was found: the editor, the SDK Launcher, both, or only
+    that Windows could not confirm that they are closed."""
+    if status[0] != "RUNNING":
+        return "PROCESS_UNKNOWN"
+    names = {name for name, pid in status.blockers}
+    return "CLOSE_BOTH" if len(names) > 1 else "CLOSE_LAUNCHER" if LAUNCHER in names else "CLOSE_SFM"
+
+
 def gate(name, journal=None):
     """Only CLEAR proceeds. RUNNING and UNKNOWN refuse before any protection or move.
 
     Without a journal nothing has been created yet: REFUSED. With the transaction's journal
     the refusal is recorded and the transaction is ABANDONED (P1 C7.6 behavior)."""
-    st, why = process_status()
+    found = process_status()
+    st, why = found
     if st != "CLEAR":
         w32.trace_event("process_gate", gate=name, decision="REFUSE", status=st, why=why)
         if journal is not None:
             journal.append({"t": "ABANDONED", "reason": "process status %s" % st, "why": why})
-        raise Stop("ABANDONED" if journal is not None else "REFUSED", "CLOSE_SFM",
-                   reason="SFM process status %s" % st, why=why, gate=name)
+        raise Stop("ABANDONED" if journal is not None else "REFUSED", close_key(found),
+                   reason="SFM process status %s" % st, why=why, gate=name, status=st,
+                   blockers=[list(b) for b in found.blockers])
     w32.trace_event("process_gate", gate=name, decision="PROCEED", status=st, why=why)
     return st, why

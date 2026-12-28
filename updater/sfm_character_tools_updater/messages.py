@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Truthful outcome text (R2 C12, Amendment §2.1) and the backend's stop exception."""
 
+UNCHANGED = "Your animation-group TXT and Character Tools data were not changed."
+
 MESSAGES = {
     "NOTHING": "Nothing was installed.",
     "INSTALLED": "Installation complete.",
@@ -12,13 +14,23 @@ MESSAGES = {
     "UNKNOWN_SCHEMA": "Use a compatible updater to recover this installation.",
     "NOOP": "Already installed; nothing changed.",
     # L-1 additions (Amendment §2.1 steps 4, 6 and 7; §2.3)
-    "CLOSE_SFM": "Close SFM and try again. Nothing was changed.",
+    # Installation Process Detection and Waiting Amendment (revision 2), section 5: each refusal names only
+    # what was detected, and uncertainty is never reported as an open program.
+    "CLOSE_SFM": "Source Filmmaker is still running. Close it normally, then try again. " + UNCHANGED,
+    "CLOSE_LAUNCHER": "The SDK Launcher is still running. Close it normally, then try again. " + UNCHANGED,
+    "CLOSE_BOTH": "Source Filmmaker and the SDK Launcher are still running. Close them normally, then try again. "
+                  + UNCHANGED,
+    "PROCESS_UNKNOWN": "Windows couldn't confirm whether Source Filmmaker and the SDK Launcher are closed. Close "
+                       "both normally, then try again. " + UNCHANGED,
     "PREPARED": "Your data is prepared. Close SFM, then install.",
     "PREPARE_AGAIN": "The prepared data no longer matches this installation. Prepare it again. Nothing was changed.",
     "PATH_TOO_LONG": "This installation's folder path is too long for the SFM tools to read. Nothing was changed.",
     "UNVERIFIED": "The installation finished, but the installed files could not be verified. "
                   "Do not use the Character Tools until the data is rebuilt or recovered.",
-    "RESTART_RUNNING": "SFM was started during installation. Close and reopen SFM before using the Character Tools.",
+    "RESTART_RUNNING": "Source Filmmaker was running when the update finished. Close and reopen it before using "
+                       "the Character Tools.",
+    "RESTART_LAUNCHER": "The SDK Launcher was running when the update finished. Close it, and close Source "
+                        "Filmmaker if it is open, before using the Character Tools.",
     "RESTART_UNKNOWN": "SFM's state could not be confirmed. If SFM is open, close and reopen it before using "
                        "the Character Tools.",
     "REOPEN": "You can now reopen SFM.",
@@ -40,7 +52,11 @@ MESSAGES = {
                                   "Close SFM, then install.",
     "PREPARED_OFFICIAL_OLDER": "Official data %s is checked and ready. It is older than official data already seen "
                                "here. Close SFM, then install.",
-    "SFM_OPEN_NOTE": "SFM appears to be open. Close SFM before installing.",
+    "CLOSE_SFM_NOTE": "Source Filmmaker is running. Close it before installing.",
+    "CLOSE_LAUNCHER_NOTE": "The SDK Launcher is running. Close it before installing.",
+    "CLOSE_BOTH_NOTE": "Source Filmmaker and the SDK Launcher are running. Close them before installing.",
+    "PROCESS_UNKNOWN_NOTE": "Windows couldn't confirm whether Source Filmmaker and the SDK Launcher are closed. "
+                            "Close both before installing.",
     "SOURCE_CHANGED": "The TXT you chose changed after it was checked. Nothing was changed. Choose the file again.",
     "SOURCE_UNREADABLE": "The TXT you chose couldn't be read. Check that it still exists and isn't open in another "
                          "program. Nothing was changed.",
@@ -65,6 +81,8 @@ MESSAGES = {
                         "it can't be trusted. Nothing was changed.",
     "RELEASE_RECORD_BUSY": "Another updater window is using this SFM installation. Close it, then try again. "
                            "Nothing was changed.",
+    "RELEASE_RECORD_CHANGED": "The updater's record of official releases changed after this data was checked. "
+                              "Nothing was changed. Check for updates again.",
     "RELEASE_RECORD_DAMAGED": "The updater's record of official releases is damaged, so official data can't be "
                               "checked. Nothing was changed.",
     "INSTALLED_REBUILD": "Your data was rebuilt from your current TXT and installed.",

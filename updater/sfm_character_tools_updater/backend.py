@@ -5,7 +5,8 @@ prepare_rebuild() / prepare_import() / prepare_official(): build and validate th
 updater-private staging (Rebuild My Data, Use Another TXT, Get Official Data). Writes nothing to the Master
 path or the authority directory, so it may run while SFM runs.
 
-install(): process gate -> (transaction, candidates, snapshots) -> installation lock ->
+install(): process gate -> (verified user backup of a TXT that will be replaced) ->
+(transaction, candidates, snapshots) -> installation lock ->
 transaction records -> process gate -> protection -> revalidation through held handles ->
 journaled no-clobber moves -> final verification through held handles -> release ->
 TXT/SIDECAR correspondence verification -> post-install process-status recheck.
@@ -19,13 +20,13 @@ import json
 import os
 import uuid
 
-from . import PREP_SCHEMA, hooks, official, w32
+from . import PREP_SCHEMA, hooks, official, user_backup, w32
 from . import candidate as cand
 from . import journal as jr
 from .layout import LEGACY_LOCK, SIDECAR_RE, TXID_RE
 from .legacy_lock import LEGACY_HANDLE, classify_legacy_lock, hold_legacy_lock
 from .messages import MESSAGES, Stop
-from .process_gate import gate, process_status
+from .process_gate import EDITOR, close_key, gate, process_status
 from .compat import inventory as software
 
 sha = cand.sha
@@ -50,6 +51,17 @@ def observe_path(path):
     if ident is None:
         return {"unreadable": True}
     return {"sha256": ident["sha256"], "file_id": ident["file_id"], "links": ident["info"]["links"]}
+
+
+def folder_ids(layout):
+    """The physical identity of the installation folders (None for one that cannot be opened)."""
+    return {k: (w32.path_identity(p, True) or {}).get("file_id") for k, p in (("cfg", layout.cfg), ("auth", layout.auth))}
+
+
+def release_record_id(log):
+    """The identity of the whole local record of official releases while `log` holds it (None: no record)."""
+    data = w32.read_all_handle(log.h)[0] if log.h is not None else None
+    return None if data is None else sha(data)
 
 
 def auth_inventory(layout):
@@ -320,13 +332,13 @@ def _stage(layout, files, check):
 
 
 def _finish(sdir, record, res, message):
+    note = res.pop("process_note")
     ok, err = w32.write_new_file(os.path.join(sdir, "prepared.json"),
                                  json.dumps(record, sort_keys=True, indent=1).encode("utf-8"))
     if not ok:
         raise Stop("REFUSED", "NOTHING", reason="staging write failed", error=w32.ename(err))
-    st = res["process_status"][0]
-    if st != "CLEAR":
-        message = "%s %s" % (message, MESSAGES["SFM_OPEN_NOTE"])
+    if note:
+        message = "%s %s" % (message, MESSAGES[note + "_NOTE"])
     res.update(prepid=record["prepid"], confirm_sha=record["destination"]["master_sha256"],
                workflow=record["workflow"], kind=record["kind"], candidate=record["candidate"],
                source=record["source"], destination=record["destination"],
@@ -338,8 +350,9 @@ def _finish(sdir, record, res, message):
 
 def _start(workflow):
     res = {"operation": "prepare", "workflow": workflow}
-    st, why = process_status()  # advisory only: preparation may run while SFM runs
-    res["process_status"] = [st, why]
+    found = process_status()  # advisory only: preparation may run while SFM runs
+    res["process_status"] = list(found)
+    res["process_note"] = None if found[0] == "CLEAR" else close_key(found)
     return res
 
 
@@ -358,7 +371,8 @@ def prepare_rebuild(layout):
     record = {"schema": PREP_SCHEMA, "prepid": prepid, "workflow": "rebuild", "kind": "rebuild",
               "source": {"sha256": sha(txt), "bytes": len(txt), "label": "current TXT"},
               "candidate": {"sidecar": name, "sidecar_sha256": sha(body), "manifest_sha256": sha(manifest)},
-              "destination": {"master_sha256": m0["sha256"]}, "consent_required": False}
+              "destination": {"master_sha256": m0["sha256"], "folders": folder_ids(layout)},
+              "consent_required": False}
     return _finish(sdir, record, res, MESSAGES["PREPARED"])
 
 
@@ -377,7 +391,7 @@ def prepare_import(layout, source):
     record = {"schema": PREP_SCHEMA, "prepid": prepid, "workflow": "import", "kind": "replace",
               "source": {"sha256": sha(txt), "bytes": len(txt), "label": "chosen TXT", "path": src_path},
               "candidate": {"sidecar": name, "sidecar_sha256": sha(body), "manifest_sha256": sha(manifest)},
-              "destination": {"master_sha256": m0["sha256"]},
+              "destination": {"master_sha256": m0["sha256"], "folders": folder_ids(layout)},
               "consent_required": sha(txt) != m0["sha256"]}
     return _finish(sdir, record, res, MESSAGES["PREPARED_IMPORT"] if record["consent_required"] else MESSAGES["PREPARED"])
 
@@ -414,6 +428,7 @@ def prepare_official(layout, package_dir, allow_older=False):
             log.append({"sequence": d["sequence"], "descriptor_sha256": desc_sha, "master_sha256": sha(txt),
                         "data_version": d["data_version"], "signing_key_id": d["signing_key_id"],
                         "published_at": d["published_at"]})
+        record_sha = release_record_id(log)
     except Stop as e:
         if e.message_key == "NOTHING" and "validation" in str(e.details.get("reason", "")):
             raise Stop("REFUSED", "PACKAGE_DAMAGED", **e.details)
@@ -423,12 +438,14 @@ def prepare_official(layout, package_dir, allow_older=False):
     record = {"schema": PREP_SCHEMA, "prepid": prepid, "workflow": "official", "kind": kind,
               "source": {"sha256": sha(txt), "bytes": len(txt), "label": "official data %s" % d["data_version"]},
               "candidate": {"sidecar": name, "sidecar_sha256": sha(body), "manifest_sha256": sha(manifest)},
-              "destination": {"master_sha256": m0["sha256"], "recognized_official": recognized},
+              "destination": {"master_sha256": m0["sha256"], "recognized_official": recognized,
+                              "folders": folder_ids(layout)},
               "consent_required": kind == "replace" and not recognized,
               "official": {"sequence": d["sequence"], "data_version": d["data_version"],
                            "release_tag": d["release_tag"], "descriptor_sha256": desc_sha,
                            "signing_key_id": d["signing_key_id"], "older_than_seen": seq["older"],
-                           "high_water_before": seq["high_water_before"], "software": sw}}
+                           "high_water_before": seq["high_water_before"], "release_record_sha256": record_sha,
+                           "software": sw}}
     v = d["data_version"]
     msg = (MESSAGES["PREPARED_OFFICIAL_OLDER"] % v if seq["older"] else
            MESSAGES["PREPARED_OFFICIAL_REPLACES"] % v if record["consent_required"] else
@@ -492,6 +509,15 @@ def install(layout, prepid, confirm_sha, accept_replacement=False):
         # A valid TXT establishes valid data, not that the installed software can consume it.
         res["software"] = software.verify_installation(
             layout, set(rec["_accepted_profiles"]) if rec["workflow"] == "official" else None)
+        if rec["workflow"] == "official":
+            # The sequence, conflict and recognized-TXT decisions of the preparation rest on this record.
+            log = official.ReleaseLog(layout)
+            try:
+                same = release_record_id(log) == rec["official"].get("release_record_sha256")
+            finally:
+                log.close()
+            if not same:
+                raise Stop("REFUSED", "RELEASE_RECORD_CHANGED", reason="release record changed since preparation")
         if rec["consent_required"] and not accept_replacement:
             raise Stop("REFUSED", "NEEDS_CONSENT", reason="replacement not confirmed")
         if kind == "rebuild":
@@ -510,7 +536,7 @@ def install(layout, prepid, confirm_sha, accept_replacement=False):
         res.update(outcome=e.outcome, message=MESSAGES[e.message_key], details=e.details)
         return res
     res.update(_activate(layout, kind, txt, rec["candidate"]["sidecar"], body, manifest, confirm_sha,
-                         hooks.candidate_write_error))
+                         rec["destination"].get("folders"), hooks.candidate_write_error))
     # Step 7: everything below runs after every handle was released.
     if res.get("outcome") in ("COMPLETE", "NOOP"):
         corr = verify_correspondence(layout)
@@ -522,19 +548,22 @@ def install(layout, prepid, confirm_sha, accept_replacement=False):
             res["message"] = {"rebuild": MESSAGES["INSTALLED_REBUILD"], "import": MESSAGES["INSTALLED_IMPORT"],
                               "official": (MESSAGES["INSTALLED_OFFICIAL_REPLACED"] if kind == "replace"
                                            else MESSAGES["INSTALLED_OFFICIAL"]) % v if v else ""}[rec["workflow"]]
-        st, why = process_status()
-        res["post_install_process_status"] = [st, why]
+        found = process_status()
+        st = found[0]
+        res["post_install_process_status"] = list(found)
         if res["outcome"] != "UNVERIFIED":
             if st == "CLEAR":
                 res["message"] = "%s %s" % (res["message"], MESSAGES["REOPEN"])
             else:
+                # Say what was detected: only the editor's own process means that the editor is open.
                 res["restart_required"] = True
-                res["message"] = "%s %s" % (res["message"],
-                                            MESSAGES["RESTART_RUNNING" if st == "RUNNING" else "RESTART_UNKNOWN"])
+                res["restart_notice"] = ("RESTART_UNKNOWN" if st != "RUNNING" else "RESTART_RUNNING"
+                                         if EDITOR in [n for n, pid in found.blockers] else "RESTART_LAUNCHER")
+                res["message"] = "%s %s" % (res["message"], MESSAGES[res["restart_notice"]])
     return res
 
 
-def _activate(layout, kind, txt, name, body, manifest, confirm_sha, inject_write_error):
+def _activate(layout, kind, txt, name, body, manifest, confirm_sha, reviewed_folders, inject_write_error):
     res = {"kind": kind}
     lock = None
     held = []
@@ -571,8 +600,10 @@ def _activate(layout, kind, txt, name, body, manifest, confirm_sha, inject_write
             raise Stop("REFUSED", "FOLDER_CHANGED", reason="unfamiliar authority content",
                        unfamiliar=unknown)
         res["legacy_lock"] = legacy_lock
-        dir_ids = {"cfg": w32.path_identity(layout.cfg, True)["file_id"],
-                   "auth": w32.path_identity(layout.auth, True)["file_id"]}
+        dir_ids = folder_ids(layout)
+        if None in dir_ids.values() or dir_ids != reviewed_folders:
+            raise Stop("REFUSED", "PREPARE_AGAIN", reason="installation folders replaced since preparation",
+                       observed=dir_ids, reviewed=reviewed_folders)
         res["preview"] = {"master": m0, "sidecars": sidecars, "manifest": manifest_old,
                           "inventory": inv, "dirs": dir_ids}
         if kind == "rebuild" and confirm_sha != sha(txt):
@@ -621,6 +652,14 @@ def _activate(layout, kind, txt, name, body, manifest, confirm_sha, inject_write
             res.update(outcome="NOOP", message=MESSAGES["NOOP"])
             w32.trace_event("result", outcome="NOOP")
             return res
+
+        if kind == "replace":
+            # Amendment (revision 2) section 5: the installed TXT will be moved out, so a verified copy of
+            # exactly that TXT must exist in the user's Backups folder first. This is not optional and no
+            # caller's flag decides it. Failure ends the attempt here, before any transaction exists.
+            res["user_backup"] = dict(user_backup.save_previous_txt(layout, m0["sha256"]),
+                                      previous_txt_replaced=False)
+            barrier("backup_saved")
 
         # C7.3: transaction directory, intent, journal, candidates (outside the active directory)
         txid = uuid.uuid4().hex
@@ -751,6 +790,13 @@ def _activate(layout, kind, txt, name, body, manifest, confirm_sha, inject_write
                            error=w32.ename(err))
             held.append(h)
             dir_pins[key] = w32.file_id(h)
+        if kind == "replace":
+            h, why = user_backup.hold(res["user_backup"], m0["sha256"])
+            if h is None:
+                del res["user_backup"]
+                journal.append({"t": "ABANDONED", "reason": "user backup not verified", "why": why})
+                raise Stop("ABANDONED", "BACKUP_FAILED", reason=why)
+            held.append(h)
         barrier("protected")
         # C7.8: revalidate bytes and physical identities through the held handles
         mism = []
@@ -810,6 +856,8 @@ def _activate(layout, kind, txt, name, body, manifest, confirm_sha, inject_write
                        problems=problems)
         journal.append({"t": "VERIFIED"})
         journal.append({"t": "COMPLETE"})
+        if kind == "replace":
+            res["user_backup"]["previous_txt_replaced"] = True
         barrier("complete")
         res.update(outcome="COMPLETE", message=MESSAGES["INSTALLED"])
         return res

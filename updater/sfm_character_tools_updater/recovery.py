@@ -44,6 +44,8 @@ def recover(layout, policy):
         return res
     lock = acquire_lock(layout)
     try:
+        # Amendment (revision 2) section 5: checked again under the lock, before any reconciliation.
+        res["process_status"] = gate("recovery-post-lock")
         for txid in sorted(os.listdir(layout.txroot)):
             res["transactions"].append(recover_one(layout, txid, policy))
         outs = [t["outcome"] for t in res["transactions"]]
