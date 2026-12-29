@@ -7,6 +7,11 @@ no localized text. SFM's editor (sfm.exe) and SDK Launcher (qsdklauncher.exe) bl
 case-insensitive executable name, machine-wide, with or without a visible window. Nothing is
 inferred from similar names, parent processes, window titles or Steam.
 
+Below Windows' medium integrity level, where ordinary programs run, Windows can leave other programs
+out of that snapshot without any error. A program below it, or one whose level can't be read, therefore
+always gets UNKNOWN. Administrator rights are never needed, asked for or checked, and other token
+restrictions are not judged. Medium integrity alone does not prove that every process is visible.
+
 CLEAR needs positive evidence: an enumeration that Windows itself ended normally, in which every
 entry has a name, this process is present and neither blocker is. Anything else that is not a
 complete enumeration containing a blocker is UNKNOWN. Only CLEAR lets an installation, a removal or
@@ -26,6 +31,10 @@ BLOCKERS = (EDITOR, LAUNCHER)
 
 TH32CS_SNAPPROCESS = 0x00000002
 ERROR_NO_MORE_FILES = 18
+TOKEN_QUERY = 0x0008
+TokenIntegrityLevel = 25
+SECURITY_MANDATORY_LABEL_AUTHORITY = bytes((0, 0, 0, 0, 0, 16))
+SECURITY_MANDATORY_MEDIUM_RID = 0x2000
 MAX_ENTRIES = 1 << 16  # far above any real process count: an enumeration that never ends is not evidence
 
 
@@ -47,6 +56,24 @@ _k32.CloseHandle.argtypes = [wt.HANDLE]
 _k32.CloseHandle.restype = wt.BOOL
 
 
+class TOKEN_MANDATORY_LABEL(ctypes.Structure):
+    _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wt.DWORD)]
+
+
+_token_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_token_k32.GetCurrentProcess.argtypes = []
+_token_k32.GetCurrentProcess.restype = wt.HANDLE
+_token_k32.CloseHandle.argtypes = [wt.HANDLE]
+_token_k32.CloseHandle.restype = wt.BOOL
+_a32 = ctypes.WinDLL("advapi32", use_last_error=True)
+_a32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+_a32.OpenProcessToken.restype = wt.BOOL
+_a32.GetTokenInformation.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
+_a32.GetTokenInformation.restype = wt.BOOL
+_a32.IsValidSid.argtypes = [ctypes.c_void_p]
+_a32.IsValidSid.restype = wt.BOOL
+
+
 class ProcessStatus(tuple):
     """(status, reason), which is how every caller unpacks and records it, plus `blockers`: the
     matched processes as (EDITOR or LAUNCHER, process ID). With UNKNOWN, `blockers` holds what an
@@ -56,6 +83,28 @@ class ProcessStatus(tuple):
         self = tuple.__new__(cls, (status, reason))
         self.blockers = tuple(blockers)
         return self
+
+
+def _integrity_level():
+    """This process's own Windows integrity level (0x2000 is medium), read from its token. Raises OSError
+    unless Windows gives one well-formed level. It only reads: nothing is requested or changed."""
+    token = wt.HANDLE()
+    if not _a32.OpenProcessToken(_token_k32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        raise OSError("OpenProcessToken failed: %s" % w32.ename(ctypes.get_last_error()))
+    try:
+        data, size = (ctypes.c_uint64 * 32)(), wt.DWORD()
+        if not _a32.GetTokenInformation(token, TokenIntegrityLevel, data, ctypes.sizeof(data), ctypes.byref(size)):
+            raise OSError("GetTokenInformation failed: %s" % w32.ename(ctypes.get_last_error()))
+        sid = TOKEN_MANDATORY_LABEL.from_buffer(data).Sid
+        if not sid or not _a32.IsValidSid(sid):
+            raise OSError("no valid integrity level")
+        # A SID: revision, number of values, 6-byte authority, then the values. A level has exactly one.
+        head = ctypes.string_at(sid, 8)
+        if head[1] != 1 or head[2:8] != SECURITY_MANDATORY_LABEL_AUTHORITY:
+            raise OSError("not an integrity level: %s" % head.hex())
+        return wt.DWORD.from_address(sid + 8).value
+    finally:
+        _token_k32.CloseHandle(token)
 
 
 def _snapshot():
@@ -125,6 +174,13 @@ def _decide(entries, end):
 def process_status(no_window=False):
     """The current ProcessStatus. Never raises. `no_window` is accepted for existing callers and
     has no effect: no child process is started."""
+    try:
+        level = _integrity_level()
+    except Exception as e:
+        return ProcessStatus("UNKNOWN", "this program's integrity level could not be read: %s" % e)
+    if level < SECURITY_MANDATORY_MEDIUM_RID:
+        return ProcessStatus("UNKNOWN", "this program runs below medium integrity (0x%04x), where Windows can hide "
+                             "other programs from it" % level)
     try:
         return _decide(*(hooks.process_snapshot or _snapshot)())
     except Exception as e:

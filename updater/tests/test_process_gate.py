@@ -2,8 +2,9 @@
 """Focused offline tests of the shared process detector (TEST-ONLY; updater and Workshop Setup).
 
 No SFM and no Steam process is started, stopped or inspected beyond the ordinary process list. The
-controlled-process test runs renamed copies of Windows' own sort.exe from a temporary folder; they
-wait for input that never comes and end when their input is closed.
+controlled-process tests run renamed copies of Windows' own sort.exe from a temporary folder; they
+wait for input that never comes and end when their input is closed. The integrity tests also start this
+file's own Python with restricted copies of the tester's token (support/isolated.py); none is elevated.
 
 usage: python -B updater/tests/test_process_gate.py
 """
@@ -22,7 +23,9 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 UPDATER = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, UPDATER)
+sys.path[:0] = [UPDATER, os.path.join(UPDATER, "tests", "support")]
+
+import isolated  # noqa: E402
 
 from sfm_character_tools_updater import hooks, process_gate  # noqa: E402
 from sfm_character_tools_updater.messages import Stop  # noqa: E402
@@ -198,6 +201,162 @@ class SnapshotTests(unittest.TestCase):
             report = self.run_with(kernel)
         self.assertEqual((report[0], kernel.closed), ("UNKNOWN", [77]))
         self.assertIn("did not end", report[1])
+
+
+def level_is(level):
+    return mock.patch.object(process_gate, "_integrity_level", lambda: level)
+
+
+class FakeToken:
+    """advapi32's three calls over a scripted answer; handles are recorded by the kernel part."""
+
+    def __init__(self, opens=True, reads=True, sid=None, valid=True):
+        self.opens, self.reads, self.valid, self.closed = opens, reads, valid, []
+        self.sid = None if sid is None else ctypes.create_string_buffer(sid, len(sid))
+
+    def OpenProcessToken(self, process, access, ref):
+        self.access = access
+        ref._obj.value = 55
+        ctypes.set_last_error(5)
+        return self.opens
+
+    def GetTokenInformation(self, token, kind, data, size, ref):
+        self.kind = kind
+        ctypes.set_last_error(6)
+        label = process_gate.TOKEN_MANDATORY_LABEL.from_buffer(data)
+        label.Sid = ctypes.addressof(self.sid) if self.sid else None
+        return self.reads
+
+    def IsValidSid(self, sid):
+        return self.valid
+
+    def GetCurrentProcess(self):
+        return -1
+
+    def CloseHandle(self, handle):
+        self.closed.append(handle.value)
+        return True
+
+
+def sid(*values, authority=16):
+    return bytes((1, len(values), 0, 0, 0, 0, 0, authority)) + b"".join(v.to_bytes(4, "little") for v in values)
+
+
+class IntegrityTests(unittest.TestCase):
+    def test_only_medium_and_above_use_the_process_list(self):
+        for level in (0, 0x0FFF, 0x1000, 0x1FFF):
+            for names in ((), ("sfm.exe",), ("qsdklauncher.exe",), ("sfm.exe", "qsdklauncher.exe")):
+                with self.subTest(level=level, names=names), level_is(level):
+                    report = decide(*names)
+                    self.assertEqual((report[0], report.blockers), ("UNKNOWN", ()))
+                    self.assertIn("below medium integrity", report[1])
+        for level in (0x2000, 0x2100, 0x3000, 0x4000):  # medium, medium plus, high, system
+            with self.subTest(level=level), level_is(level):
+                self.assertEqual([decide(*n)[0] for n in ((), ("sfm.exe",), ("qsdklauncher.exe",))],
+                                 ["CLEAR", "RUNNING", "RUNNING"])
+                self.assertEqual(decide(end=5)[0], "UNKNOWN")
+
+    def answer(self, fake):
+        with mock.patch.object(process_gate, "_a32", fake), mock.patch.object(process_gate, "_token_k32", fake):
+            return decide()
+
+    def test_level_is_read_from_a_query_only_token_that_is_released(self):
+        for level, status in ((0x1000, "UNKNOWN"), (0x2000, "CLEAR"), (0x3000, "CLEAR")):
+            fake = FakeToken(sid=sid(level))
+            self.assertEqual(self.answer(fake)[0], status)
+            self.assertEqual((fake.access, fake.kind, fake.closed), (8, 25, [55]))
+
+    def test_every_failure_to_read_the_level_is_unknown_and_refused(self):
+        for name, fake, closed in (
+                ("token can't be opened", FakeToken(opens=False), []),
+                ("level can't be read", FakeToken(reads=False, sid=sid(0x2000)), [55]),
+                ("no SID", FakeToken(), [55]),
+                ("invalid SID", FakeToken(sid=sid(0x2000), valid=False), [55]),
+                ("another kind of SID", FakeToken(sid=sid(0x2000, authority=5)), [55]),
+                ("two values", FakeToken(sid=sid(0x2000, 0x2000)), [55]),
+                ("no value", FakeToken(sid=sid()), [55])):
+            with self.subTest(case=name):
+                report = self.answer(fake)
+                self.assertEqual((report[0], report.blockers, fake.closed), ("UNKNOWN", (), closed), report)
+                self.assertIn("integrity level could not be read", report[1])
+        with mock.patch.object(process_gate, "_integrity_level", side_effect=RuntimeError("injected")):
+            for gate, journal in (("pre-lock", None), ("post-lock", []), ("recovery", None)):
+                with self.assertRaises(Stop) as stop:
+                    process_gate.gate(gate, journal)
+                self.assertEqual(stop.exception.details["status"], "UNKNOWN")
+
+
+def token(level=None, deny=(), privileges=True, lua=False):
+    """A copy of the tester's own token with fewer rights, never more."""
+    a, own, new = isolated.adv, wt.HANDLE(), wt.HANDLE()
+    isolated._ok(a.OpenProcessToken(isolated.k32.GetCurrentProcess(), 0x00AF, ctypes.byref(own)), "OpenProcessToken")
+    groups = (isolated.SidAttr * max(len(deny), 1))()
+    for i, name in enumerate(deny):
+        isolated._ok(a.ConvertStringSidToSidW(name, ctypes.cast(ctypes.byref(groups[i]), ctypes.POINTER(ctypes.c_void_p))), "sid")
+    isolated._ok(a.CreateRestrictedToken(own, (0 if privileges else 1) | (4 if lua else 0), len(deny),
+                                         groups if deny else None, 0, None, 0, None, ctypes.byref(new)), "restrict")
+    if level is not None:
+        value = ctypes.c_void_p()
+        isolated._ok(a.ConvertStringSidToSidW("S-1-16-%d" % level, ctypes.byref(value)), "level")
+        label = isolated.SidAttr(value, 0x20)
+        isolated._ok(a.SetTokenInformation(new, 25, ctypes.byref(label), ctypes.sizeof(label)), "set level")
+    isolated.k32.CloseHandle(own)
+    return new
+
+
+ANSWERS = ("CLEAR", "RUNNING", "UNKNOWN")
+ASK = ("import sys; sys.dont_write_bytecode = True; sys.path.insert(0, %r); "
+       "from sfm_character_tools_updater import process_gate as g; a = %r; entries, end = g._snapshot(); "
+       "sys.exit(100 + 10 * a.index(g.process_status()[0]) + a.index(g._decide(entries, end)[0]))" % (UPDATER, ANSWERS))
+
+
+class RealTokenTests(unittest.TestCase):
+    """The real Windows answers, in a real process with each kind of token."""
+
+    def ask(self, **kw):
+        """(the detector's answer, the answer from the process list alone) inside such a process."""
+        with mock.patch.object(isolated, "token", lambda: token(**kw)):
+            p = isolated.Program([sys.executable, "-I", "-c", ASK], dict(os.environ), UPDATER)
+        p.wait(30)
+        self.assertIn(p.returncode, range(100, 123))
+        return ANSWERS[(p.returncode - 100) // 10], ANSWERS[(p.returncode - 100) % 10]
+
+    def test_each_kind_of_token_with_neither_either_and_both(self):
+        if process_gate.process_status()[0] != "CLEAR":
+            self.skipTest("SFM or its SDK Launcher is open; controlled processes were not started")
+        folder = tempfile.mkdtemp(prefix="sct_gate_test_")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        for names in ((), ("sfm.exe",), ("qsdklauncher.exe",), ("sfm.exe", "qsdklauncher.exe")):
+            children = []
+            try:
+                for name in names:
+                    path = os.path.join(folder, name)
+                    if not os.path.exists(path):
+                        shutil.copyfile(os.path.join(os.environ["SystemRoot"], "System32", "sort.exe"), path)
+                    children.append(subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                     creationflags=subprocess.CREATE_NO_WINDOW))
+                usual = "RUNNING" if names else "CLEAR"
+                for kind, kw, want in (
+                        ("ordinary", {}, usual),
+                        ("medium, a group denied", {"deny": ("S-1-5-11",)}, usual),
+                        ("medium, without privileges", {"privileges": False}, usual),
+                        ("medium, as a standard user", {"lua": True, "deny": ("S-1-5-32-544",)}, usual),
+                        ("low", {"level": 0x1000}, "UNKNOWN"),
+                        ("low, without privileges", {"level": 0x1000, "privileges": False}, "UNKNOWN")):
+                    with self.subTest(names=names, kind=kind):
+                        answer, listed = self.ask(**kw)
+                        self.assertEqual([c.poll() for c in children], [None] * len(names))  # alive throughout
+                        print("  open: %-26s %-28s -> %-8s (process list alone: %s)" % (
+                            " + ".join(names) or "neither", kind, answer, listed))
+                        self.assertEqual(answer, want)
+            finally:
+                for child in children:
+                    child.stdin.close()
+                    child.wait(10)
+
+    def test_the_tests_themselves_are_not_elevated(self):
+        self.assertEqual(process_gate._integrity_level(), 0x2000)
+        self.assertFalse(ctypes.WinDLL("shell32").IsUserAnAdmin())
 
 
 class RealWindowsTests(unittest.TestCase):
