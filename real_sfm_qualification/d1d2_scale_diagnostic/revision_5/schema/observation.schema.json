@@ -1,0 +1,869 @@
+{
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "title": "D1D2-observation-v1: one file per submission, <label>.take<N>.json",
+ "type": "object",
+ "properties": {
+  "format": {
+   "enum": [
+    "D1D2-observation-v1"
+   ]
+  },
+  "label": {
+   "type": "string"
+  },
+  "take": {
+   "type": "integer"
+  },
+  "run_id": {
+   "type": "string"
+  },
+  "pid": {
+   "type": "integer"
+  },
+  "observer_sha256": {
+   "type": "string"
+  },
+  "python": {
+   "type": "string"
+  },
+  "executable": {
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "loaded_tools": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "problems": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "traceback": {
+   "type": "string"
+  },
+  "complete": {
+   "type": "boolean"
+  },
+  "checks": {
+   "type": "object",
+   "properties": {
+    "body_read_twice_identical": {
+     "type": "boolean"
+    },
+    "session_unchanged": {
+     "type": "boolean"
+    },
+    "document_keys_unchanged": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "body_read_twice_identical",
+    "document_keys_unchanged",
+    "session_unchanged"
+   ],
+   "additionalProperties": false
+  },
+  "session_before": {
+   "$ref": "#/definitions/session"
+  },
+  "session_after": {
+   "$ref": "#/definitions/session"
+  },
+  "digest_before": {
+   "$ref": "#/definitions/digest"
+  },
+  "digest_after": {
+   "$ref": "#/definitions/digest"
+  },
+  "body": {
+   "anyOf": [
+    {
+     "type": "null"
+    },
+    {
+     "$ref": "#/definitions/body"
+    }
+   ]
+  }
+ },
+ "required": [
+  "body",
+  "checks",
+  "complete",
+  "digest_after",
+  "digest_before",
+  "executable",
+  "format",
+  "label",
+  "loaded_tools",
+  "observer_sha256",
+  "pid",
+  "problems",
+  "python",
+  "run_id",
+  "session_after",
+  "session_before",
+  "take"
+ ],
+ "additionalProperties": false,
+ "definitions": {
+  "field": {
+   "description": "One native read. A failed read is never replaced by a default.",
+   "type": "object",
+   "required": [
+    "status"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "status": {
+     "enum": [
+      "READ",
+      "ABSENT",
+      "UNREADABLE",
+      "UNSUPPORTED"
+     ]
+    },
+    "value": {},
+    "error": {
+     "type": "string"
+    }
+   }
+  },
+  "ident": {
+   "description": "Native identity; handles are valid only within one SFM process (pid).",
+   "type": "object",
+   "properties": {
+    "handle": {
+     "type": "integer"
+    },
+    "type": {
+     "type": "string"
+    },
+    "name": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "handle",
+    "name",
+    "type"
+   ],
+   "additionalProperties": false
+  },
+  "references": {
+   "type": "object",
+   "required": [
+    "status"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "status": {
+     "enum": [
+      "READ",
+      "UNREADABLE"
+     ]
+    },
+    "error": {
+     "type": "string"
+    },
+    "value": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "owner": {
+        "$ref": "#/definitions/ident"
+       },
+       "attribute": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "attribute",
+       "owner"
+      ],
+      "additionalProperties": false
+     }
+    }
+   }
+  },
+  "frame": {
+   "type": "object",
+   "properties": {
+    "start_ticks": {
+     "$ref": "#/definitions/field"
+    },
+    "end_ticks": {
+     "$ref": "#/definitions/field"
+    },
+    "offset_ticks": {
+     "$ref": "#/definitions/field"
+    },
+    "time_scale": {
+     "$ref": "#/definitions/field"
+    }
+   },
+   "required": [
+    "end_ticks",
+    "offset_ticks",
+    "start_ticks",
+    "time_scale"
+   ],
+   "additionalProperties": false
+  },
+  "dag_state": {
+   "description": "Raw evaluated transform. Units: SFM units; quaternions XYZW.",
+   "type": "object",
+   "properties": {
+    "local_position": {
+     "$ref": "#/definitions/field"
+    },
+    "local_orientation": {
+     "$ref": "#/definitions/field"
+    },
+    "scale": {
+     "$ref": "#/definitions/field"
+    },
+    "world_position": {
+     "$ref": "#/definitions/field"
+    },
+    "world_orientation": {
+     "$ref": "#/definitions/field"
+    },
+    "has_override_parent": {
+     "$ref": "#/definitions/field"
+    },
+    "override_attributes": {
+     "$ref": "#/definitions/field"
+    },
+    "dag": {
+     "$ref": "#/definitions/ident"
+    },
+    "transform": {
+     "$ref": "#/definitions/ident"
+    },
+    "parent_dags": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     }
+    }
+   },
+   "required": [
+    "dag",
+    "has_override_parent",
+    "local_orientation",
+    "local_position",
+    "override_attributes",
+    "parent_dags",
+    "scale",
+    "transform",
+    "world_orientation",
+    "world_position"
+   ],
+   "additionalProperties": false
+  },
+  "layer": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/definitions/ident"
+    },
+    "key_count": {
+     "type": "integer"
+    },
+    "key_index_at_mapped": {
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "keys_sha256": {
+     "type": "string"
+    },
+    "keys": {
+     "description": "[ticks, value] pairs, or null above the recording cap",
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2
+     }
+    }
+   },
+   "required": [
+    "id",
+    "key_count",
+    "key_index_at_mapped",
+    "keys",
+    "keys_sha256"
+   ],
+   "additionalProperties": false
+  },
+  "channel": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/definitions/ident"
+    },
+    "binding": {
+     "type": "object",
+     "additionalProperties": {
+      "$ref": "#/definitions/field"
+     }
+    },
+    "clips": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "clip": {
+        "type": "integer"
+       },
+       "shot": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "clip",
+       "shot"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "clock_ticks": {
+     "description": "DmeChannel.GetCurrentTime()",
+     "$ref": "#/definitions/field"
+    },
+    "log": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/definitions/ident"
+      }
+     ]
+    },
+    "log_status": {
+     "enum": [
+      "NO-LOG",
+      "ZERO-LAYERS",
+      "EMPTY-LAYERS",
+      "KEYED",
+      "UNREADABLE"
+     ]
+    },
+    "log_error": {
+     "type": "string"
+    },
+    "layers": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "type": "array",
+       "items": {
+        "$ref": "#/definitions/layer"
+       }
+      }
+     ]
+    },
+    "log_fields": {
+     "type": "object",
+     "additionalProperties": {
+      "$ref": "#/definitions/field"
+     }
+    },
+    "value_at_mapped": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/definitions/field"
+      }
+     ]
+    },
+    "value_at_clock": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/definitions/field"
+      }
+     ]
+    }
+   },
+   "required": [
+    "binding",
+    "clips",
+    "clock_ticks",
+    "id",
+    "layers",
+    "log",
+    "log_fields",
+    "log_status",
+    "value_at_clock",
+    "value_at_mapped"
+   ],
+   "additionalProperties": false
+  },
+  "input": {
+   "type": "object",
+   "properties": {
+    "channel": {
+     "type": "integer"
+    },
+    "to_attribute": {
+     "type": "string"
+    },
+    "channel_references": {
+     "$ref": "#/definitions/references"
+    },
+    "control": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/definitions/ident"
+      }
+     ]
+    },
+    "control_attributes": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "type": "object",
+       "additionalProperties": {
+        "$ref": "#/definitions/field"
+       }
+      }
+     ]
+    },
+    "control_references": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/definitions/references"
+      }
+     ]
+    },
+    "control_writers": {
+     "type": [
+      "array",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "channel",
+    "channel_references",
+    "control",
+    "control_attributes",
+    "control_references",
+    "control_writers",
+    "to_attribute"
+   ],
+   "additionalProperties": false
+  },
+  "output": {
+   "type": "object",
+   "properties": {
+    "channel": {
+     "type": "integer"
+    },
+    "channel_references": {
+     "$ref": "#/definitions/references"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/definitions/ident"
+      }
+     ]
+    },
+    "source_attributes": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "type": "object",
+       "additionalProperties": {
+        "$ref": "#/definitions/field"
+       }
+      }
+     ]
+    },
+    "source_references": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/definitions/references"
+      }
+     ]
+    },
+    "inputs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/definitions/input"
+     }
+    }
+   },
+   "required": [
+    "channel",
+    "channel_references",
+    "inputs",
+    "source",
+    "source_attributes",
+    "source_references"
+   ],
+   "additionalProperties": false
+  },
+  "scale_chain": {
+   "type": "object",
+   "properties": {
+    "target": {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "enum": [
+        "model",
+        "bone"
+       ]
+      },
+      "name": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "kind",
+      "name"
+     ],
+     "additionalProperties": false
+    },
+    "transform": {
+     "$ref": "#/definitions/ident"
+    },
+    "dag_owners": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     }
+    },
+    "scale": {
+     "$ref": "#/definitions/field"
+    },
+    "transform_references": {
+     "$ref": "#/definitions/references"
+    },
+    "outputs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/definitions/output"
+     }
+    }
+   },
+   "required": [
+    "dag_owners",
+    "outputs",
+    "scale",
+    "target",
+    "transform",
+    "transform_references"
+   ],
+   "additionalProperties": false
+  },
+  "digest": {
+   "type": "object",
+   "properties": {
+    "sha256": {
+     "type": "string"
+    },
+    "channels": {
+     "type": "integer"
+    },
+    "unreadable": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "channels",
+    "sha256",
+    "unreadable"
+   ],
+   "additionalProperties": false
+  },
+  "session": {
+   "type": "object",
+   "properties": {
+    "document": {
+     "type": "string"
+    },
+    "document_root": {
+     "type": "integer"
+    },
+    "head_seconds": {
+     "type": "number"
+    },
+    "head_ticks": {
+     "type": "integer"
+    },
+    "current_shot": {
+     "anyOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/definitions/ident"
+      }
+     ]
+    },
+    "timeline_mode": {
+     "$ref": "#/definitions/field"
+    },
+    "timeline_mode_name": {
+     "$ref": "#/definitions/field"
+    },
+    "selection": {
+     "$ref": "#/definitions/field"
+    },
+    "undo": {
+     "type": "object",
+     "additionalProperties": {
+      "$ref": "#/definitions/field"
+     }
+    },
+    "document_dirty": {
+     "$ref": "#/definitions/field"
+    }
+   },
+   "required": [
+    "current_shot",
+    "document",
+    "document_dirty",
+    "document_root",
+    "head_seconds",
+    "head_ticks",
+    "selection",
+    "timeline_mode",
+    "timeline_mode_name",
+    "undo"
+   ],
+   "additionalProperties": false
+  },
+  "body": {
+   "type": "object",
+   "properties": {
+    "shots": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "$ref": "#/definitions/ident"
+       },
+       "frame": {
+        "$ref": "#/definitions/frame"
+       },
+       "animation_sets": {
+        "type": "array",
+        "items": {
+         "$ref": "#/definitions/ident"
+        }
+       }
+      },
+      "required": [
+       "animation_sets",
+       "frame",
+       "id"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "shot": {
+     "$ref": "#/definitions/ident"
+    },
+    "animation_set": {
+     "$ref": "#/definitions/ident"
+    },
+    "channels_clip": {
+     "$ref": "#/definitions/ident"
+    },
+    "clip_frame": {
+     "$ref": "#/definitions/frame"
+    },
+    "time": {
+     "description": "Exact integer ticks (0.1 ms).",
+     "type": "object",
+     "properties": {
+      "t_doc": {
+       "type": "integer"
+      },
+      "t_shot": {
+       "type": "integer"
+      },
+      "t_chan": {
+       "type": "integer"
+      },
+      "t_shot_reverse": {
+       "type": "integer"
+      },
+      "t_doc_reverse": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "t_chan",
+      "t_doc",
+      "t_doc_reverse",
+      "t_shot",
+      "t_shot_reverse"
+     ],
+     "additionalProperties": false
+    },
+    "model": {
+     "type": "object",
+     "properties": {
+      "model_name": {
+       "$ref": "#/definitions/field"
+      },
+      "checksum": {
+       "$ref": "#/definitions/field"
+      },
+      "state": {
+       "$ref": "#/definitions/dag_state"
+      }
+     },
+     "required": [
+      "checksum",
+      "model_name",
+      "state"
+     ],
+     "additionalProperties": false
+    },
+    "ancestors": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     }
+    },
+    "bones": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "index": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "state": {
+        "$ref": "#/definitions/dag_state"
+       }
+      },
+      "required": [
+       "index",
+       "name",
+       "state"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "channels": {
+     "type": "array",
+     "items": {
+      "$ref": "#/definitions/channel"
+     }
+    },
+    "scale_chains": {
+     "type": "array",
+     "items": {
+      "$ref": "#/definitions/scale_chain"
+     }
+    },
+    "operators": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "owner": {
+        "enum": [
+         "animation_set",
+         "shot"
+        ]
+       },
+       "id": {
+        "$ref": "#/definitions/ident"
+       }
+      },
+      "required": [
+       "id",
+       "owner"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "rig_nodes": {
+     "type": "array",
+     "items": {
+      "$ref": "#/definitions/ident"
+     }
+    },
+    "controls": {
+     "type": "array",
+     "items": {
+      "$ref": "#/definitions/ident"
+     }
+    }
+   },
+   "required": [
+    "ancestors",
+    "animation_set",
+    "bones",
+    "channels",
+    "channels_clip",
+    "clip_frame",
+    "controls",
+    "model",
+    "operators",
+    "rig_nodes",
+    "scale_chains",
+    "shot",
+    "shots",
+    "time"
+   ],
+   "additionalProperties": false
+  }
+ }
+}

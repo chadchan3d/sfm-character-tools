@@ -1,0 +1,82 @@
+{
+ "format": "D1D2-config-v1",
+ "route": "existing installation (Owner decision; exception accepted by Astra)",
+ "run": "E:/SFM_U0B_Scratch/d1d2-run-r5-01",
+ "sfm_exe": "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/sfm.exe",
+ "observer_sha256": "64fff09788bd926e601a6749ee35e8c32483eb1d40af2c2f224ccd7d10888343",
+ "model": {
+  "path": "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/tf/models/player/engineer.mdl",
+  "sha256": "a505bba46574f265a8df60abc7bb6c0370535c99b3f7988e571d010010a8508c",
+  "name": "models/player/engineer.mdl",
+  "checksum": 1732717760
+ },
+ "registry_key": "HKCU\\Software\\Valve\\Source Filmmaker",
+ "protected": [
+  {
+   "path": "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/usermod/scripts",
+   "mode": "hash",
+   "backup": true
+  },
+  {
+   "path": "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/usermod/cfg",
+   "mode": "hash",
+   "backup": true
+  },
+  {
+   "path": "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/platform/scripts",
+   "mode": "hash",
+   "backup": true
+  },
+  {
+   "path": "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/platform/config",
+   "mode": "hash",
+   "backup": true
+  },
+  {
+   "path": "%USERPROFILE%/Documents/SFM Character Preset Manager",
+   "mode": "hash",
+   "backup": true
+  },
+  {
+   "path": "E:/SourceFilmMaker Sessions",
+   "mode": "meta"
+  },
+  {
+   "path": "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/usermod/elements",
+   "mode": "meta"
+  },
+  {
+   "path": "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/usermod",
+   "mode": "meta",
+   "recursive": false
+  },
+  {
+   "path": "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game",
+   "mode": "meta",
+   "recursive": false
+  }
+ ],
+ "session_name": "d1d2_scratch_r5",
+ "min_free_gb": 10,
+ "incidental_proven": [
+  "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/usermod/cfg/config.cfg",
+  "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/usermod/demoheader.tmp",
+  "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/usermod/tf2_playerstats.dmx"
+ ],
+ "incidental_probable": [
+  "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/platform/config/ingamedialogconfig.vdf",
+  "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/platform/config/serverbrowser.vdf",
+  "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/steam_appid.txt"
+ ],
+ "autosave_marker_folders": [
+  "%USERPROFILE%",
+  "%APPDATA%",
+  "%LOCALAPPDATA%",
+  "%TEMP%",
+  "%USERPROFILE%/Documents",
+  "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game",
+  "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/bin",
+  "E:/SteamLibrary/steamapps/common/SourceFilmmaker/game/usermod",
+  "E:/SourceFilmMaker Sessions"
+ ]
+}

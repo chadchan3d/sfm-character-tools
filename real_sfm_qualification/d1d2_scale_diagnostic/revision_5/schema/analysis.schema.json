@@ -1,0 +1,297 @@
+{
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "title": "D1D2-analysis-v1: offline judgement of one run",
+ "type": "object",
+ "properties": {
+  "format": {
+   "enum": [
+    "D1D2-analysis-v1"
+   ]
+  },
+  "limits": {
+   "type": "object"
+  },
+  "observations_used": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "observations_outside_the_plan": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "evidence_problems": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "time_domains": {
+   "type": "object"
+  },
+  "scope": {
+   "type": "string"
+  },
+  "D1": {
+   "type": "object",
+   "properties": {
+    "verdict": {
+     "enum": [
+      "CONSISTENT",
+      "INVESTIGATE",
+      "INCONCLUSIVE"
+     ]
+    },
+    "problems": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "targets": {
+     "type": "object"
+    },
+    "returns": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     }
+    },
+    "edits": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     }
+    },
+    "mode_1": {
+     "type": "string"
+    },
+    "findings": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "pass_outputs": {
+     "type": "object",
+     "properties": {
+      "observed": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      },
+      "timing_challenged": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [
+      "observed",
+      "timing_challenged"
+     ],
+     "additionalProperties": false
+    }
+   },
+   "required": [
+    "edits",
+    "findings",
+    "mode_1",
+    "pass_outputs",
+    "problems",
+    "returns",
+    "targets",
+    "verdict"
+   ],
+   "additionalProperties": false
+  },
+  "D2": {
+   "type": "object",
+   "properties": {
+    "verdict": {
+     "enum": [
+      "PASS",
+      "FAIL",
+      "INVESTIGATE-DRIFT",
+      "INCONCLUSIVE"
+     ]
+    },
+    "inconclusive": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "failed": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "drift": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "fixture": {
+     "type": "object"
+    },
+    "cases": {
+     "type": "object",
+     "additionalProperties": {
+      "$ref": "#/definitions/case"
+     }
+    },
+    "other_observations": {
+     "type": "object"
+    },
+    "repeats": {
+     "type": "object"
+    }
+   },
+   "required": [
+    "cases",
+    "drift",
+    "failed",
+    "fixture",
+    "inconclusive",
+    "other_observations",
+    "repeats",
+    "verdict"
+   ],
+   "additionalProperties": false
+  }
+ },
+ "required": [
+  "D1",
+  "D2",
+  "evidence_problems",
+  "format",
+  "limits",
+  "observations_outside_the_plan",
+  "observations_used",
+  "scope",
+  "time_domains"
+ ],
+ "additionalProperties": false,
+ "definitions": {
+  "residual": {
+   "type": "object",
+   "properties": {
+    "position": {
+     "type": "object"
+    },
+    "orientation": {
+     "type": "object"
+    },
+    "within_limits": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "orientation",
+    "position",
+    "within_limits"
+   ],
+   "additionalProperties": false
+  },
+  "case": {
+   "type": "object",
+   "required": [
+    "model_scale",
+    "bone_scales",
+    "max_cumulative",
+    "own_locals"
+   ],
+   "properties": {
+    "model_scale": {
+     "type": "number"
+    },
+    "bone_scales": {
+     "type": "object"
+    },
+    "max_cumulative": {
+     "type": "number"
+    },
+    "own_locals": {
+     "$ref": "#/definitions/routes"
+    },
+    "predicted_from_reference": {
+     "$ref": "#/definitions/routes"
+    },
+    "alternatives": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "object",
+      "properties": {
+       "applicable": {
+        "type": "boolean"
+       },
+       "rejected": {
+        "type": "boolean"
+       },
+       "failing_edges": {
+        "type": "integer"
+       },
+       "max": {
+        "type": "number"
+       },
+       "bone": {
+        "type": [
+         "string",
+         "null"
+        ]
+       }
+      },
+      "required": [
+       "applicable",
+       "bone",
+       "failing_edges",
+       "max",
+       "rejected"
+      ],
+      "additionalProperties": false
+     }
+    }
+   }
+  },
+  "routes": {
+   "type": "object",
+   "properties": {
+    "edge_quaternion": {
+     "$ref": "#/definitions/residual"
+    },
+    "edge_matrix": {
+     "$ref": "#/definitions/residual"
+    },
+    "model_quaternion": {
+     "$ref": "#/definitions/residual"
+    },
+    "model_matrix": {
+     "$ref": "#/definitions/residual"
+    },
+    "boundary_quaternion": {
+     "$ref": "#/definitions/residual"
+    },
+    "route_disagreement": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "boundary_quaternion",
+    "edge_matrix",
+    "edge_quaternion",
+    "model_matrix",
+    "model_quaternion",
+    "route_disagreement"
+   ],
+   "additionalProperties": false
+  }
+ }
+}

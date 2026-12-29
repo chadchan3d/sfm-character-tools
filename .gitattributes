@@ -410,3 +410,7 @@ release/v1.1.0-rc5/README.txt -text
 
 # Installation UX correction (2026-12-27): the approved amendment is cited by its exact SHA-256.
 updater_qualification/design/INSTALLATION_PROCESS_DETECTION_AND_WAITING_AMENDMENT_REV2.md text eol=lf
+
+# D1-D2 Revision 5 handoff (2026-12-28): the approved package and Astra's reviews, exact bytes, never normalized
+real_sfm_qualification/d1d2_scale_diagnostic/revision_5/** -text
+real_sfm_qualification/d1d2_scale_diagnostic/reviews/** -text
